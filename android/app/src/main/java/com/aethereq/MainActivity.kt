@@ -13,10 +13,23 @@ import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -37,6 +50,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -47,7 +61,11 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.aethereq.audio.EqForegroundService
+import kotlinx.coroutines.delay
+import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 data class WadaColorTheme(
     val id: String,
@@ -320,6 +338,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         startAndBindEqService()
+        serviceRef.value?.restartVisualizer()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -334,6 +353,11 @@ class MainActivity : ComponentActivity() {
 
     private fun requestRuntimePermissions() {
         val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             ContextCompat.checkSelfPermission(
                 this,
@@ -403,26 +427,91 @@ fun AetherEqScreen(service: EqForegroundService?) {
     var selectedBandIndex by remember { mutableIntStateOf(3) }
     var showPaletteSheet by remember { mutableStateOf(false) }
 
-    val theme = WADA_THEMES.find { it.id == themeId } ?: WADA_THEMES[0]
+    val targetTheme = WADA_THEMES.find { it.id == themeId } ?: WADA_THEMES[0]
 
-    // Sync system bars with active dark/paper-light Sanzo Wada palette
+    // Smooth crossfaded 3-color Sanzo Wada tokens
+    val animBg by animateColorAsState(targetTheme.bg, tween(350), label = "bg")
+    val animSurface by animateColorAsState(targetTheme.surface, tween(350), label = "surface")
+    val animSurfaceAlt by animateColorAsState(targetTheme.surfaceAlt, tween(350), label = "surfaceAlt")
+    val animBorder by animateColorAsState(targetTheme.border, tween(350), label = "border")
+    val animText by animateColorAsState(targetTheme.text, tween(350), label = "text")
+    val animMuted by animateColorAsState(targetTheme.textMuted, tween(350), label = "muted")
+    val animPrimary by animateColorAsState(targetTheme.primary, tween(350), label = "primary")
+    val animAccent by animateColorAsState(targetTheme.accent, tween(350), label = "accent")
+
+    // Infinite breathing pulse for glowing active band halo + live indicator
+    val infiniteTransition = rememberInfiniteTransition(label = "eqPulse")
+    val pulsePhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1700, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulsePhase"
+    )
+    val ambientPhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 4800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ambientPhase"
+    )
+
+    // Spring-animated 20-band gains so presets and bypass transitions morph fluidly
+    val animatedGains = List(20) { idx ->
+        val target = if (bypassed) 0f else gains[idx]
+        animateFloatAsState(
+            targetValue = target,
+            animationSpec = spring(
+                dampingRatio = 0.78f,
+                stiffness = Spring.StiffnessMediumLow
+            ),
+            label = "bandAnim$idx"
+        ).value
+    }
+
+    // Real-time smoothed 64-bin FFT spectrum + peak dBFS polling (~40fps)
+    val smoothedBins = remember {
+        mutableStateListOf(*Array(EqForegroundService.SPECTRUM_BIN_COUNT) { 0f })
+    }
+    var peakDbfs by remember { mutableFloatStateOf(-60f) }
+    var isLiveAudio by remember { mutableStateOf(false) }
+
+    LaunchedEffect(service) {
+        service?.applyAll(gains.toList(), preamp, bypassed)
+        service?.restartVisualizer()
+        while (true) {
+            val snap = service?.readSpectrum()
+            if (snap != null) {
+                isLiveAudio = snap.isLiveAudio
+                peakDbfs = peakDbfs * 0.65f + snap.peakDbfs * 0.35f
+                for (i in 0 until EqForegroundService.SPECTRUM_BIN_COUNT) {
+                    val target = snap.bins[i]
+                    val current = smoothedBins[i]
+                    // Fast attack, smooth silky decay
+                    val coeff = if (target > current) 0.55f else 0.22f
+                    smoothedBins[i] = current + (target - current) * coeff
+                }
+            }
+            delay(24L)
+        }
+    }
+
+    // Sync system status & navigation bar icons with active dark/paper-light palette
     SideEffect {
         val window = (view.context as? Activity)?.window ?: return@SideEffect
         @Suppress("DEPRECATION")
-        window.statusBarColor = theme.bg.toArgb()
+        window.statusBarColor = targetTheme.bg.toArgb()
         @Suppress("DEPRECATION")
-        window.navigationBarColor = theme.bg.toArgb()
+        window.navigationBarColor = targetTheme.bg.toArgb()
         val controller = WindowCompat.getInsetsController(window, view)
-        controller.isAppearanceLightStatusBars = !theme.isDark
-        controller.isAppearanceLightNavigationBars = !theme.isDark
+        controller.isAppearanceLightStatusBars = !targetTheme.isDark
+        controller.isAppearanceLightNavigationBars = !targetTheme.isDark
     }
 
-    // Push saved curve whenever foreground DSP service binds
-    LaunchedEffect(service) {
-        service?.applyAll(gains.toList(), preamp, bypassed)
-    }
-
-    // Persist user curve & palette locally
     fun savePrefs() {
         prefs.edit()
             .putString("theme_id", themeId)
@@ -433,16 +522,19 @@ fun AetherEqScreen(service: EqForegroundService?) {
             .apply()
     }
 
+    val latestBypassed by rememberUpdatedState(bypassed)
+    val latestService by rememberUpdatedState(service)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(theme.bg)
+            .background(animBg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Top Header with Sanzo Wada 3-Color Palette Selector + EQ Power Toggle
+        // Header with Sanzo Wada 3-Color Swatch Button + EQ Power Toggle
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -451,14 +543,14 @@ fun AetherEqScreen(service: EqForegroundService?) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "AetherEQ",
-                    color = theme.primary,
+                    color = animPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = service?.connectedBluetoothName?.let { "$it · 20-Band DSP" }
                         ?: "20-Band System Bluetooth DSP",
-                    color = theme.textMuted,
+                    color = animMuted,
                     fontSize = 11.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -469,21 +561,20 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Sanzo Wada 3-Color Swatch Button
                 Row(
                     modifier = Modifier
                         .height(40.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(theme.surface)
-                        .border(1.dp, theme.border, RoundedCornerShape(12.dp))
+                        .background(animSurface)
+                        .border(1.dp, animBorder, RoundedCornerShape(12.dp))
                         .clickable { showPaletteSheet = true }
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = theme.shortName,
-                        color = theme.text,
+                        text = targetTheme.shortName,
+                        color = animText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
                     )
@@ -492,33 +583,32 @@ fun AetherEqScreen(service: EqForegroundService?) {
                             modifier = Modifier
                                 .size(10.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(theme.bg)
-                                .border(0.75.dp, theme.border, RoundedCornerShape(3.dp))
+                                .background(animBg)
+                                .border(0.75.dp, animBorder, RoundedCornerShape(3.dp))
                         )
                         Box(
                             modifier = Modifier
                                 .size(10.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(theme.primary)
+                                .background(animPrimary)
                         )
                         Box(
                             modifier = Modifier
                                 .size(10.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(theme.accent)
+                                .background(animAccent)
                         )
                     }
                 }
 
-                // EQ On / Bypassed Button
                 Box(
                     modifier = Modifier
                         .height(40.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(if (bypassed) theme.surface else theme.accent.copy(alpha = 0.16f))
+                        .background(if (bypassed) animSurface else animAccent.copy(alpha = 0.16f))
                         .border(
                             1.dp,
-                            if (bypassed) theme.border else theme.accent,
+                            if (bypassed) animBorder else animAccent,
                             RoundedCornerShape(12.dp)
                         )
                         .clickable {
@@ -531,7 +621,7 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 ) {
                     Text(
                         text = if (bypassed) "Bypass" else "EQ On",
-                        color = if (bypassed) theme.textMuted else theme.accent,
+                        color = if (bypassed) animMuted else animAccent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -547,10 +637,10 @@ fun AetherEqScreen(service: EqForegroundService?) {
                     modifier = Modifier
                         .height(36.dp)
                         .clip(RoundedCornerShape(11.dp))
-                        .background(if (isSelected) theme.primary else theme.surface)
+                        .background(if (isSelected) animPrimary else animSurface)
                         .border(
                             1.dp,
-                            if (isSelected) theme.primary else theme.border,
+                            if (isSelected) animPrimary else animBorder,
                             RoundedCornerShape(11.dp)
                         )
                         .clickable {
@@ -566,7 +656,7 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 ) {
                     Text(
                         text = preset.name,
-                        color = if (isSelected) theme.bg else theme.text,
+                        color = if (isSelected) animBg else animText,
                         fontSize = 12.sp,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
                     )
@@ -574,13 +664,13 @@ fun AetherEqScreen(service: EqForegroundService?) {
             }
         }
 
-        // 20-Band Sanzo Wada Live Curve Graph
+        // Interactive Live Spectrum + Animated 20-Band Curve Card
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
-                .background(theme.surface)
-                .border(1.dp, theme.border, RoundedCornerShape(16.dp))
+                .background(animSurface)
+                .border(1.dp, animBorder, RoundedCornerShape(16.dp))
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -592,124 +682,271 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 val activeGain = gains[selectedBandIndex]
                 val sign = if (activeGain > 0f) "+" else ""
                 Text(
-                    text = "B${selectedBandIndex + 1} · ${bandLabels[selectedBandIndex]} Hz · $sign${"%.1f".format(activeGain)} dB",
-                    color = theme.textMuted,
+                    text = "B${selectedBandIndex + 1} · ${bandLabels[selectedBandIndex]} Hz · $sign${
+                        String.format(Locale.US, "%.1f", activeGain)
+                    } dB",
+                    color = animMuted,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
                 )
-                Text(
-                    text = if (bypassed) "BYPASSED" else "20-BAND DSP",
-                    color = if (bypassed) theme.textMuted else theme.accent,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace
-                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (!bypassed) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    animAccent.copy(
+                                        alpha = if (isLiveAudio) (0.55f + pulsePhase * 0.45f) else (0.35f + pulsePhase * 0.35f)
+                                    )
+                                )
+                        )
+                    }
+                    Text(
+                        text = when {
+                            bypassed -> "BYPASSED"
+                            isLiveAudio -> "Peak ${String.format(Locale.US, "%.1f", peakDbfs)} dBFS"
+                            else -> "20-BAND DSP"
+                        },
+                        color = if (bypassed) animMuted else animAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(104.dp)
+                    .height(140.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(theme.surfaceAlt)
-                    .border(1.dp, theme.border, RoundedCornerShape(12.dp))
+                    .background(animSurfaceAlt)
+                    .border(1.dp, animBorder, RoundedCornerShape(12.dp))
             ) {
-                Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .pointerInput(Unit) {
+                            fun handleTouch(offset: Offset) {
+                                val w = size.width.toFloat().coerceAtLeast(1f)
+                                val h = size.height.toFloat().coerceAtLeast(1f)
+                                val idx = ((offset.x / w) * 19f).roundToInt().coerceIn(0, 19)
+                                selectedBandIndex = idx
+                                if (!latestBypassed) {
+                                    val midY = h / 2f
+                                    val rawDb = ((midY - offset.y) / (h * 0.44f)) * 12f
+                                    val snapped = (rawDb.coerceIn(-12f, 12f) * 10f).roundToInt() / 10f
+                                    activePresetId = "custom"
+                                    gains[idx] = snapped
+                                    latestService?.setBandGain(idx, snapped)
+                                }
+                            }
+
+                            detectTapGestures { offset ->
+                                handleTouch(offset)
+                                savePrefs()
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                    val idx = ((offset.x / w) * 19f).roundToInt().coerceIn(0, 19)
+                                    selectedBandIndex = idx
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                    val h = size.height.toFloat().coerceAtLeast(1f)
+                                    val idx = selectedBandIndex
+                                    if (!latestBypassed) {
+                                        val midY = h / 2f
+                                        val rawDb = ((midY - change.position.y) / (h * 0.44f)) * 12f
+                                        val snapped = (rawDb.coerceIn(-12f, 12f) * 10f).roundToInt() / 10f
+                                        activePresetId = "custom"
+                                        gains[idx] = snapped
+                                        latestService?.setBandGain(idx, snapped)
+                                    }
+                                },
+                                onDragEnd = { savePrefs() },
+                                onDragCancel = { savePrefs() }
+                            )
+                        }
+                ) {
                     val w = size.width
                     val h = size.height
                     val midY = h / 2f
 
-                    // +/- 6 dB and 0 dB reference gridlines
+                    // Gridlines: +6, 0, -6 dB
                     drawLine(
-                        color = theme.border.copy(alpha = 0.6f),
+                        color = animBorder.copy(alpha = 0.55f),
                         start = Offset(0f, h * 0.25f),
                         end = Offset(w, h * 0.25f),
                         strokeWidth = 1f
                     )
                     drawLine(
-                        color = theme.border,
+                        color = animBorder,
                         start = Offset(0f, midY),
                         end = Offset(w, midY),
                         strokeWidth = 1.5f
                     )
                     drawLine(
-                        color = theme.border.copy(alpha = 0.6f),
+                        color = animBorder.copy(alpha = 0.55f),
                         start = Offset(0f, h * 0.75f),
                         end = Offset(w, h * 0.75f),
                         strokeWidth = 1f
                     )
 
-                    val pts = gains.mapIndexed { i, g ->
-                        val x = if (gains.size > 1) (i.toFloat() / (gains.size - 1)) * w else w / 2f
-                        val effectiveG = if (bypassed) 0f else g
-                        val y = midY - (effectiveG / 12f) * (h * 0.45f)
+                    // Subtle vertical octave guides
+                    val octaveGuides = listOf(0, 3, 5, 7, 9, 11, 13, 15, 17, 19)
+                    for (idx in octaveGuides) {
+                        val gx = (idx.toFloat() / 19f) * w
+                        drawLine(
+                            color = animBorder.copy(alpha = 0.3f),
+                            start = Offset(gx, 0f),
+                            end = Offset(gx, h),
+                            strokeWidth = 1f
+                        )
+                    }
+
+                    // Live 64-bin FFT Spectrum Silhouette (or gentle breathing idle acoustic trace)
+                    val binCount = EqForegroundService.SPECTRUM_BIN_COUNT
+                    val specPath = Path().apply {
+                        moveTo(0f, h)
+                        for (i in 0 until binCount) {
+                            val t = i.toFloat() / (binCount - 1)
+                            val sx = t * w
+                            val mag = if (isLiveAudio) {
+                                smoothedBins[i]
+                            } else {
+                                // Gentle living harmonic shimmer when audio stream is idle
+                                val wave1 = sin(ambientPhase + t * 7.5f) * 0.5f + 0.5f
+                                val wave2 = sin(-ambientPhase * 0.7f + t * 15f) * 0.5f + 0.5f
+                                (0.04f + 0.08f * wave1 * wave2)
+                            }
+                            val sy = h - mag * h * 0.88f
+                            lineTo(sx, sy)
+                        }
+                        lineTo(w, h)
+                        close()
+                    }
+                    drawPath(
+                        path = specPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                if (bypassed) animMuted.copy(alpha = 0.14f)
+                                else animAccent.copy(alpha = if (isLiveAudio) 0.34f else 0.14f),
+                                animPrimary.copy(alpha = 0.03f)
+                            )
+                        )
+                    )
+
+                    // Composite Animated 20-Band Curve
+                    val pts = animatedGains.mapIndexed { i, g ->
+                        val x = (i.toFloat() / 19f) * w
+                        val y = midY - (g / 12f) * (h * 0.44f)
                         Offset(x, y)
                     }
 
-                    if (pts.isNotEmpty()) {
-                        val linePath = Path().apply {
-                            moveTo(pts.first().x, pts.first().y)
-                            for (i in 0 until pts.size - 1) {
-                                val p0 = pts[i]
-                                val p1 = pts[i + 1]
-                                val cx = (p0.x + p1.x) / 2f
-                                cubicTo(cx, p0.y, cx, p1.y, p1.x, p1.y)
-                            }
-                        }
-                        val fillPath = Path().apply {
-                            addPath(linePath)
-                            lineTo(pts.last().x, midY)
-                            lineTo(pts.first().x, midY)
-                            close()
-                        }
-
-                        val curveColor = if (bypassed) theme.textMuted else theme.primary
-                        drawPath(
-                            path = fillPath,
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    curveColor.copy(alpha = 0.26f),
-                                    curveColor.copy(alpha = 0.03f)
-                                )
-                            )
-                        )
-                        drawPath(
-                            path = linePath,
-                            color = curveColor,
-                            style = Stroke(
-                                width = 3.2f,
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round
-                            )
-                        )
-
-                        pts.forEachIndexed { idx, pt ->
-                            val isSel = idx == selectedBandIndex
-                            if (isSel) {
-                                drawCircle(
-                                    color = theme.accent.copy(alpha = 0.24f),
-                                    radius = 12f,
-                                    center = pt
-                                )
-                                drawCircle(
-                                    color = theme.accent,
-                                    radius = 6f,
-                                    center = pt
-                                )
-                            } else {
-                                drawCircle(
-                                    color = theme.surfaceAlt,
-                                    radius = 4f,
-                                    center = pt
-                                )
-                                drawCircle(
-                                    color = curveColor,
-                                    radius = 3f,
-                                    center = pt
-                                )
-                            }
+                    val linePath = Path().apply {
+                        moveTo(pts.first().x, pts.first().y)
+                        for (i in 0 until pts.size - 1) {
+                            val p0 = pts[i]
+                            val p1 = pts[i + 1]
+                            val cx = (p0.x + p1.x) / 2f
+                            cubicTo(cx, p0.y, cx, p1.y, p1.x, p1.y)
                         }
                     }
+                    val fillPath = Path().apply {
+                        addPath(linePath)
+                        lineTo(pts.last().x, midY)
+                        lineTo(pts.first().x, midY)
+                        close()
+                    }
+
+                    val curveColor = if (bypassed) animMuted else animPrimary
+                    drawPath(
+                        path = fillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                curveColor.copy(alpha = 0.24f),
+                                curveColor.copy(alpha = 0.03f)
+                            )
+                        )
+                    )
+                    drawPath(
+                        path = linePath,
+                        color = curveColor,
+                        style = Stroke(
+                            width = 3.4f,
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+
+                    // 20 Band Nodes with Breathing Pulsing Accent Ring on Selected Band
+                    pts.forEachIndexed { idx, pt ->
+                        val isSel = idx == selectedBandIndex
+                        if (isSel && !bypassed) {
+                            val haloRadius = 11f + pulsePhase * 4.5f
+                            val haloAlpha = 0.45f - pulsePhase * 0.2f
+                            drawCircle(
+                                color = animAccent.copy(alpha = haloAlpha),
+                                radius = haloRadius,
+                                center = pt
+                            )
+                            drawCircle(
+                                color = animAccent,
+                                radius = haloRadius - 2f,
+                                center = pt,
+                                style = Stroke(width = 2f)
+                            )
+                            drawCircle(
+                                color = animAccent,
+                                radius = 6.2f,
+                                center = pt
+                            )
+                            drawCircle(
+                                color = animSurfaceAlt,
+                                radius = 6.2f,
+                                center = pt,
+                                style = Stroke(width = 1.4f)
+                            )
+                        } else {
+                            drawCircle(
+                                color = curveColor,
+                                radius = if (isSel) 5.2f else 3.6f,
+                                center = pt
+                            )
+                            drawCircle(
+                                color = animSurfaceAlt,
+                                radius = if (isSel) 5.2f else 3.6f,
+                                center = pt,
+                                style = Stroke(width = 1.2f)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Crisp frequency scale footer under the graph
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                listOf("25", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k").forEach { lbl ->
+                    Text(
+                        text = lbl,
+                        color = animMuted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
             }
         }
@@ -720,8 +957,8 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 .weight(1f)
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
-                .background(theme.surface)
-                .border(1.dp, theme.border, RoundedCornerShape(16.dp))
+                .background(animSurface)
+                .border(1.dp, animBorder, RoundedCornerShape(16.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
@@ -732,7 +969,7 @@ fun AetherEqScreen(service: EqForegroundService?) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (isSelected) theme.surfaceAlt else Color.Transparent)
+                        .background(if (isSelected) animSurfaceAlt else Color.Transparent)
                         .clickable { selectedBandIndex = index }
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -740,7 +977,7 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 ) {
                     Text(
                         text = if (label.endsWith("k")) label else "${label}Hz",
-                        color = if (isSelected) theme.accent else theme.textMuted,
+                        color = if (isSelected) animAccent else animMuted,
                         fontSize = 11.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                         fontFamily = FontFamily.Monospace,
@@ -759,14 +996,14 @@ fun AetherEqScreen(service: EqForegroundService?) {
                         valueRange = -12f..12f,
                         modifier = Modifier.weight(1f),
                         colors = SliderDefaults.colors(
-                            thumbColor = if (isSelected) theme.accent else theme.text,
-                            activeTrackColor = if (isSelected) theme.accent else theme.primary,
-                            inactiveTrackColor = theme.border
+                            thumbColor = if (isSelected) animAccent else animText,
+                            activeTrackColor = if (isSelected) animAccent else animPrimary,
+                            inactiveTrackColor = animBorder
                         )
                     )
                     Text(
-                        text = "${if (gain > 0f) "+" else ""}${"%.1f".format(gain)}",
-                        color = if (isSelected) theme.accent else theme.text,
+                        text = "${if (gain > 0f) "+" else ""}${String.format(Locale.US, "%.1f", gain)}",
+                        color = if (isSelected) animAccent else animText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         fontFamily = FontFamily.Monospace,
@@ -781,8 +1018,8 @@ fun AetherEqScreen(service: EqForegroundService?) {
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
-                .background(theme.surface)
-                .border(1.dp, theme.border, RoundedCornerShape(16.dp))
+                .background(animSurface)
+                .border(1.dp, animBorder, RoundedCornerShape(16.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Row(
@@ -792,13 +1029,13 @@ fun AetherEqScreen(service: EqForegroundService?) {
             ) {
                 Text(
                     text = "Preamp Headroom",
-                    color = theme.text,
+                    color = animText,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "${if (preamp > 0f) "+" else ""}${"%.1f".format(preamp)} dB",
-                    color = theme.accent,
+                    text = "${if (preamp > 0f) "+" else ""}${String.format(Locale.US, "%.1f", preamp)} dB",
+                    color = animAccent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
@@ -815,9 +1052,9 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 onValueChangeFinished = { savePrefs() },
                 valueRange = -12f..12f,
                 colors = SliderDefaults.colors(
-                    thumbColor = theme.text,
-                    activeTrackColor = theme.primary,
-                    inactiveTrackColor = theme.border
+                    thumbColor = animText,
+                    activeTrackColor = animPrimary,
+                    inactiveTrackColor = animBorder
                 )
             )
         }
@@ -829,8 +1066,8 @@ fun AetherEqScreen(service: EqForegroundService?) {
         ModalBottomSheet(
             onDismissRequest = { showPaletteSheet = false },
             sheetState = sheetState,
-            containerColor = theme.surface,
-            contentColor = theme.text
+            containerColor = animSurface,
+            contentColor = animText
         ) {
             Column(
                 modifier = Modifier
@@ -848,13 +1085,13 @@ fun AetherEqScreen(service: EqForegroundService?) {
                 ) {
                     Text(
                         text = "Sanzo Wada · 3-Color Palettes",
-                        color = theme.text,
+                        color = animText,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = "Haishoku",
-                        color = theme.textMuted,
+                        color = animMuted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
                     )
@@ -865,15 +1102,15 @@ fun AetherEqScreen(service: EqForegroundService?) {
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     items(WADA_THEMES) { item ->
-                        val selected = item.id == theme.id
+                        val selected = item.id == targetTheme.id
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(if (selected) theme.surfaceAlt else Color.Transparent)
+                                .background(if (selected) animSurfaceAlt else Color.Transparent)
                                 .border(
                                     1.dp,
-                                    if (selected) item.accent else theme.border.copy(alpha = 0.6f),
+                                    if (selected) item.accent else animBorder.copy(alpha = 0.6f),
                                     RoundedCornerShape(14.dp)
                                 )
                                 .clickable {
@@ -888,13 +1125,13 @@ fun AetherEqScreen(service: EqForegroundService?) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = item.name,
-                                    color = if (selected) item.accent else theme.text,
+                                    color = if (selected) item.accent else animText,
                                     fontSize = 13.sp,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                 )
                                 Text(
                                     text = "${item.code} · ${if (item.isDark) "Dark" else "Paper Light"}",
-                                    color = theme.textMuted,
+                                    color = animMuted,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
@@ -909,21 +1146,21 @@ fun AetherEqScreen(service: EqForegroundService?) {
                                         .size(16.dp)
                                         .clip(CircleShape)
                                         .background(item.bg)
-                                        .border(1.dp, theme.border, CircleShape)
+                                        .border(1.dp, animBorder, CircleShape)
                                 )
                                 Box(
                                     modifier = Modifier
                                         .size(16.dp)
                                         .clip(CircleShape)
                                         .background(item.primary)
-                                        .border(1.dp, theme.border, CircleShape)
+                                        .border(1.dp, animBorder, CircleShape)
                                 )
                                 Box(
                                     modifier = Modifier
                                         .size(16.dp)
                                         .clip(CircleShape)
                                         .background(item.accent)
-                                        .border(1.dp, theme.border, CircleShape)
+                                        .border(1.dp, animBorder, CircleShape)
                                 )
                             }
                         }
