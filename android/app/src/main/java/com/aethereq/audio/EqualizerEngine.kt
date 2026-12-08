@@ -87,6 +87,7 @@ class EqualizerEngine(private val audioSessionId: Int = 0) {
         isBypassed = bypass
         try {
             dynamics?.enabled = !bypass
+            dynamics?.setInputGainAllChannelsTo(if (bypass) 0f else preampDb)
             applyAllBands()
         } catch (t: Throwable) {
             Log.e("AetherEQ", "Error toggling bypass", t)
