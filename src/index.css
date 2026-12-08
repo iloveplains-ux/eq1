@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #111827;
+    color: #F3F1EC;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--wada-bg, #111827);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--wada-border, #2A3854);
+    border-radius: 3px;
+  }
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+input[type='range'].h-fader {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--wada-border, #2A3854);
+  cursor: pointer;
+}
+
+input[type='range'].h-fader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--wada-text, #F3F1EC);
+  border: 2px solid var(--wada-bg, #111827);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: transform 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type='range'].h-fader::-webkit-slider-thumb:active {
+  transform: scale(1.1);
+}
+
+input[type='range'].h-fader::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--wada-text, #F3F1EC);
+  border: 2px solid var(--wada-bg, #111827);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}

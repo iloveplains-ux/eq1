@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0D0F12"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" stroke="#242933" stroke-width="4"/>
+  <!-- Three precision fader tracks -->
+  <rect x="132" y="128" width="16" height="256" rx="8" fill="#242933"/>
+  <rect x="248" y="128" width="16" height="256" rx="8" fill="#242933"/>
+  <rect x="364" y="128" width="16" height="256" rx="8" fill="#242933"/>
+  <!-- Active signal fill -->
+  <rect x="132" y="216" width="16" height="168" rx="8" fill="#FF6B2C"/>
+  <rect x="248" y="164" width="16" height="220" rx="8" fill="#FF6B2C"/>
+  <rect x="364" y="248" width="16" height="136" rx="8" fill="#FF6B2C"/>
+  <!-- Fader caps -->
+  <rect x="108" y="196" width="64" height="40" rx="10" fill="#F4F5F7"/>
+  <rect x="122" y="214" width="36" height="4" rx="2" fill="#0D0F12"/>
+  <rect x="224" y="144" width="64" height="40" rx="10" fill="#F4F5F7"/>
+  <rect x="238" y="162" width="36" height="4" rx="2" fill="#0D0F12"/>
+  <rect x="340" y="228" width="64" height="40" rx="10" fill="#F4F5F7"/>
+  <rect x="354" y="246" width="36" height="4" rx="2" fill="#0D0F12"/>
+</svg>

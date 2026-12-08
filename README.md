@@ -1,11 +1,12 @@
-<div align="center">
+# AetherEQ — Mobile & Bluetooth Equalizer
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+AetherEQ includes two synced targets in one repository:
 
-  <h1>Built with AI Studio</h2>
+1. **Web App & Android PWA (`src/`)**: Runs directly in the browser preview and installs onto Android or iOS home screens. Features a 20-band parametric/graphic Web Audio API equalizer (`BiquadFilterNode`, 25Hz–16kHz with per-band Q, center frequency, and 0.1 dB fine gain), A/B blind compare, 4096-point FFT spectrum analyzer, binaural headphone crossfeed, subsonic HPF, Harman/Diffuse Field target presets, local audio file playback, and per-device Bluetooth EQ profiles.
+2. **Native Android App (`android/`)**: Kotlin + Jetpack Compose app using Android `DynamicsProcessing` (API 28+, 20 Pre-EQ bands) and a foreground `BluetoothA2dp` service for **system-wide** equalization across Spotify, YouTube, and other media apps.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+## Building the Android APK via GitHub
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
-
-</div>
+1. Push this repository to GitHub.
+2. Open the **Actions** tab and run **Build Android APK** (or push any change under `android/`).
+3. Download the `AetherEQ-debug-apk` artifact and install `app-debug.apk` on your Android phone.
