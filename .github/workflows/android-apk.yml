@@ -8,6 +8,9 @@ on:
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -35,3 +38,17 @@ jobs:
         with:
           name: AetherEQ-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish Direct APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk AetherEQ.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest AetherEQ.apk --clobber
+          else
+            gh release create latest AetherEQ.apk \
+              --title "AetherEQ Android APK" \
+              --notes "Direct Android APK download — tap AetherEQ.apk below to download and install." \
+              --latest
+          fi
