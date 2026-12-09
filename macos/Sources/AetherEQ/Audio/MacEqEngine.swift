@@ -126,6 +126,45 @@ private final class StereoRingBuffer {
     }
 }
 
+private final class MonoSpectrumBuffer {
+    private let capacity: Int
+    private var samples: [Float]
+    private var writeIndex = 0
+    private var lock = os_unfair_lock_s()
+
+    init(capacity: Int = 2048) {
+        self.capacity = capacity
+        self.samples = [Float](repeating: 0, count: capacity)
+    }
+
+    func reset() {
+        os_unfair_lock_lock(&lock)
+        for i in 0..<capacity { samples[i] = 0 }
+        writeIndex = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func pushStereo(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int) {
+        os_unfair_lock_lock(&lock)
+        for i in 0..<count {
+            samples[writeIndex] = 0.5 * (left[i] + right[i])
+            writeIndex = (writeIndex + 1) % capacity
+        }
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func readLatest(into dest: inout [Float]) {
+        os_unfair_lock_lock(&lock)
+        let n = min(dest.count, capacity)
+        var idx = (writeIndex - n + capacity) % capacity
+        for i in 0..<n {
+            dest[i] = samples[idx]
+            idx = (idx + 1) % capacity
+        }
+        os_unfair_lock_unlock(&lock)
+    }
+}
+
 final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     static let spectrumBinCount = 64
 
@@ -143,12 +182,13 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     @Published var peakDbfs: Float = -60
     @Published var hasLiveSignal: Bool = false
 
-    private let outputEngine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
-    private let inputMixer = AVAudioMixerNode()
+    // Manual-rendering AVAudioEngine (immune to macOS default-device switches!)
+    private var outputEngine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
+    private var inputMixer = AVAudioMixerNode()
     private var liveSourceNode: AVAudioSourceNode?
-    private let eqUnit = AVAudioUnitEQ(numberOfBands: 20)
-    private let limiterUnit = AVAudioUnitEffect(
+    private var eqUnit = AVAudioUnitEQ(numberOfBands: 20)
+    private var limiterUnit = AVAudioUnitEffect(
         audioComponentDescription: AudioComponentDescription(
             componentType: kAudioUnitType_Effect,
             componentSubType: kAudioUnitSubType_PeakLimiter,
@@ -157,12 +197,22 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             componentFlagsMask: 0
         )
     )
+    private var manualRenderBlock: AVAudioEngineManualRenderingBlock?
+    private var renderScratchBuffer: AVAudioPCMBuffer?
+
+    // Direct CoreAudio Output IOProc bound to the user's selected physical headphones/speakers
+    private var activeOutputDeviceID: AudioDeviceID = 0
+    private var outputIOProcID: AudioDeviceIOProcID?
+    private var isOutputRunning: Bool = false
+    private var outputIsFloat: Bool = true
+    private var outputBitsPerChannel: UInt32 = 32
+    private var outputIsNonInterleaved: Bool = false
 
     // Primary TCC-friendly AVFoundation capture session (BlackHole 2ch / virtual & hardware inputs)
     private var captureSession: AVCaptureSession?
     private let captureQueue = DispatchQueue(label: "com.aethereq.capture", qos: .userInteractive)
 
-    // Fallback CoreAudio IOProc state (used only if AVCaptureDevice doesn't expose the AudioDeviceID)
+    // Fallback CoreAudio input IOProc state
     private var activeCaptureDeviceID: AudioDeviceID = 0
     private var captureIOProcID: AudioDeviceIOProcID?
     private var captureIsNonInterleaved: Bool = false
@@ -172,6 +222,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     private var currentGraphSampleRate: Double = 48000
 
     private let ringBuffer = StereoRingBuffer()
+    private let spectrumBuffer = MonoSpectrumBuffer(capacity: 2048)
     private var audioFile: AVAudioFile?
     private var lastSignalTime: CFAbsoluteTime = 0
 
@@ -183,8 +234,11 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     private var fftReal: [Float]
     private var fftImag: [Float]
     private var fftMags: [Float]
+    private var fftMonoScratch: [Float]
     private var smoothedBins = [Float](repeating: 0, count: spectrumBinCount)
     private let logFreqs: [Float]
+    private var spectrumTimer: DispatchSourceTimer?
+    private let spectrumQueue = DispatchQueue(label: "com.aethereq.spectrum", qos: .utility)
 
     private var bands: [MacEqBand] = MacEqBand.default20
     private var preampDb: Double = 0
@@ -200,6 +254,12 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         return noErr
     }
 
+    private let outputIOProc: AudioDeviceIOProc = { _, _, _, _, outOutputData, _, inClientData in
+        guard let inClientData else { return noErr }
+        let engine = Unmanaged<MacEqEngine>.fromOpaque(inClientData).takeUnretainedValue()
+        return engine.handleCoreAudioOutput(outOutputData)
+    }
+
     override init() {
         self.fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         var win = [Float](repeating: 0, count: fftSize)
@@ -208,6 +268,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         self.fftReal = [Float](repeating: 0, count: fftSize / 2)
         self.fftImag = [Float](repeating: 0, count: fftSize / 2)
         self.fftMags = [Float](repeating: 0, count: fftSize / 2)
+        self.fftMonoScratch = [Float](repeating: 0, count: fftSize)
 
         let minLog = log10(25.0)
         let maxLog = log10(16000.0)
@@ -219,11 +280,14 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
 
         refreshDevicesSync()
         installDeviceChangeListener()
-        setupOutputGraph(sampleRate: deviceNominalSampleRate(selectedOutputDeviceID) ?? 48000)
+        setupOutputPipeline(for: selectedOutputDeviceID)
         applyBands(bands)
+        startSpectrumTimer()
     }
 
     deinit {
+        spectrumTimer?.cancel()
+        stopOutputIO()
         stopCaptureEngine()
         restoreSystemOutputIfNeeded()
         outputEngine.stop()
@@ -378,12 +442,13 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         return rate
     }
 
-    private func inputStreamFormat(_ deviceID: AudioDeviceID) -> AudioStreamBasicDescription? {
+    private func streamFormat(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> AudioStreamBasicDescription? {
+        guard deviceID != 0 else { return nil }
         var asbd = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamFormat,
-            mScope: kAudioDevicePropertyScopeInput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &asbd) == noErr else {
@@ -407,17 +472,45 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         return list.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
-    // MARK: - Output Audio Graph (Player + Live Source -> 20-Band EQ -> Limiter -> Output)
+    // MARK: - Manual-Rendering DSP Graph + Direct CoreAudio Output
 
-    private func setupOutputGraph(sampleRate: Double) {
-        currentGraphSampleRate = sampleRate
+    private func setupOutputPipeline(for deviceID: AudioDeviceID) {
+        stopOutputIO()
         outputEngine.stop()
-        outputEngine.reset()
+        manualRenderBlock = nil
 
-        // Bind hardware output device BEFORE connecting graph nodes so AVAudioEngine negotiates formats cleanly
-        applyOutputDeviceSelection()
+        let outASBD = streamFormat(deviceID, scope: kAudioDevicePropertyScopeOutput)
+        let targetRate = (outASBD?.mSampleRate ?? 0) > 0
+            ? outASBD!.mSampleRate
+            : (deviceNominalSampleRate(deviceID) ?? 48000)
 
-        let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
+        if let asbd = outASBD {
+            outputIsFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            outputBitsPerChannel = asbd.mBitsPerChannel > 0 ? asbd.mBitsPerChannel : 32
+            outputIsNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        } else {
+            outputIsFloat = true
+            outputBitsPerChannel = 32
+            outputIsNonInterleaved = false
+        }
+
+        currentGraphSampleRate = targetRate
+
+        let engine = AVAudioEngine()
+        let pNode = AVAudioPlayerNode()
+        let mixer = AVAudioMixerNode()
+        let eq = AVAudioUnitEQ(numberOfBands: 20)
+        let limiter = AVAudioUnitEffect(
+            audioComponentDescription: AudioComponentDescription(
+                componentType: kAudioUnitType_Effect,
+                componentSubType: kAudioUnitSubType_PeakLimiter,
+                componentManufacturer: kAudioUnitManufacturer_Apple,
+                componentFlags: 0,
+                componentFlagsMask: 0
+            )
+        )
+
+        let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: targetRate, channels: 2)!
 
         let source = AVAudioSourceNode(format: stereoFormat) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
             guard let self else { return noErr }
@@ -435,32 +528,152 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             }
             return noErr
         }
-        self.liveSourceNode = source
 
-        outputEngine.attach(playerNode)
-        outputEngine.attach(source)
-        outputEngine.attach(inputMixer)
-        outputEngine.attach(eqUnit)
-        outputEngine.attach(limiterUnit)
+        engine.attach(pNode)
+        engine.attach(source)
+        engine.attach(mixer)
+        engine.attach(eq)
+        engine.attach(limiter)
 
-        outputEngine.connect(playerNode, to: inputMixer, format: nil)
-        outputEngine.connect(source, to: inputMixer, format: stereoFormat)
-        outputEngine.connect(inputMixer, to: eqUnit, format: stereoFormat)
-        outputEngine.connect(eqUnit, to: limiterUnit, format: stereoFormat)
-        outputEngine.connect(limiterUnit, to: outputEngine.mainMixerNode, format: stereoFormat)
-        outputEngine.connect(outputEngine.mainMixerNode, to: outputEngine.outputNode, format: nil)
-
-        limiterUnit.removeTap(onBus: 0)
-        limiterUnit.installTap(onBus: 0, bufferSize: AVAudioFrameCount(fftSize), format: stereoFormat) { [weak self] buffer, _ in
-            self?.processSpectrum(buffer)
-        }
+        let fileFormat = audioFile?.processingFormat ?? stereoFormat
+        engine.connect(pNode, to: mixer, format: fileFormat)
+        engine.connect(source, to: mixer, format: stereoFormat)
+        engine.connect(mixer, to: eq, format: stereoFormat)
+        engine.connect(eq, to: limiter, format: stereoFormat)
+        engine.connect(limiter, to: engine.mainMixerNode, format: stereoFormat)
 
         do {
-            outputEngine.prepare()
-            try outputEngine.start()
+            try engine.enableManualRenderingMode(.realtime, format: stereoFormat, maximumFrameCount: 4096)
+            engine.prepare()
+            try engine.start()
+
+            self.outputEngine = engine
+            self.playerNode = pNode
+            self.inputMixer = mixer
+            self.liveSourceNode = source
+            self.eqUnit = eq
+            self.limiterUnit = limiter
+            self.manualRenderBlock = engine.manualRenderingBlock
+            self.renderScratchBuffer = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: 4096)
         } catch {
             DispatchQueue.main.async {
-                self.statusMessage = "Audio engine start warning: \(error.localizedDescription)"
+                self.statusMessage = "Audio DSP engine error: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @discardableResult
+    private func startOutputIO(on deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != 0 else { return false }
+        if isOutputRunning && activeOutputDeviceID == deviceID {
+            return true
+        }
+        stopOutputIO()
+
+        var procID: AudioDeviceIOProcID?
+        let clientPtr = Unmanaged.passUnretained(self).toOpaque()
+        let createErr = AudioDeviceCreateIOProcID(deviceID, outputIOProc, clientPtr, &procID)
+        guard createErr == noErr, let validProc = procID else {
+            statusMessage = "Failed opening output device (err \(createErr))"
+            return false
+        }
+
+        activeOutputDeviceID = deviceID
+        outputIOProcID = validProc
+        isOutputRunning = true
+
+        let startErr = AudioDeviceStart(deviceID, validProc)
+        guard startErr == noErr else {
+            stopOutputIO()
+            statusMessage = "Failed starting output device (err \(startErr))"
+            return false
+        }
+        return true
+    }
+
+    private func stopOutputIO() {
+        isOutputRunning = false
+        if let procID = outputIOProcID, activeOutputDeviceID != 0 {
+            AudioDeviceStop(activeOutputDeviceID, procID)
+            AudioDeviceDestroyIOProcID(activeOutputDeviceID, procID)
+        }
+        outputIOProcID = nil
+        activeOutputDeviceID = 0
+        spectrumBuffer.reset()
+    }
+
+    private func handleCoreAudioOutput(_ outputData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
+        let outABL = UnsafeMutableAudioBufferListPointer(outputData)
+        guard outABL.count > 0, let firstBuf = outABL.first, firstBuf.mData != nil else {
+            return noErr
+        }
+
+        let bufChannels = max(1, Int(firstBuf.mNumberChannels))
+        let bytesPerSample = max(1, Int(outputBitsPerChannel) / 8)
+        let frames = min(4096, Int(firstBuf.mDataByteSize) / (bytesPerSample * bufChannels))
+        guard frames > 0 else { return noErr }
+
+        guard isOutputRunning,
+              let renderBlock = manualRenderBlock,
+              let scratch = renderScratchBuffer else {
+            zeroOutputBuffers(outABL)
+            return noErr
+        }
+
+        scratch.frameLength = AVAudioFrameCount(frames)
+        var renderErr: OSStatus = noErr
+        let renderStatus = renderBlock(AVAudioFrameCount(frames), scratch.mutableAudioBufferList, &renderErr)
+
+        guard renderStatus == .success, let chData = scratch.floatChannelData else {
+            zeroOutputBuffers(outABL)
+            return noErr
+        }
+
+        let left = chData[0]
+        let right = scratch.format.channelCount > 1 ? chData[1] : chData[0]
+
+        spectrumBuffer.pushStereo(left: left, right: right, count: frames)
+
+        if outputIsFloat && outputBitsPerChannel == 32 {
+            if outputIsNonInterleaved || outABL.count >= 2 {
+                if let dstL = outABL[0].mData?.assumingMemoryBound(to: Float.self) {
+                    memcpy(dstL, left, frames * MemoryLayout<Float>.size)
+                }
+                if outABL.count >= 2, let dstR = outABL[1].mData?.assumingMemoryBound(to: Float.self) {
+                    memcpy(dstR, right, frames * MemoryLayout<Float>.size)
+                }
+            } else if let dst = outABL[0].mData?.assumingMemoryBound(to: Float.self) {
+                for i in 0..<frames {
+                    let base = i * bufChannels
+                    dst[base] = left[i]
+                    if bufChannels > 1 { dst[base + 1] = right[i] }
+                    if bufChannels > 2 {
+                        for c in 2..<bufChannels { dst[base + c] = 0 }
+                    }
+                }
+            }
+        } else if !outputIsFloat && outputBitsPerChannel == 16 {
+            if let dst = outABL[0].mData?.assumingMemoryBound(to: Int16.self) {
+                let scale: Float = 32767.0
+                for i in 0..<frames {
+                    let base = i * bufChannels
+                    let lVal = max(-1.0, min(1.0, left[i])) * scale
+                    let rVal = max(-1.0, min(1.0, right[i])) * scale
+                    dst[base] = Int16(lVal)
+                    if bufChannels > 1 { dst[base + 1] = Int16(rVal) }
+                }
+            }
+        } else {
+            zeroOutputBuffers(outABL)
+        }
+
+        return noErr
+    }
+
+    private func zeroOutputBuffers(_ abl: UnsafeMutableAudioBufferListPointer) {
+        for i in 0..<abl.count {
+            if let ptr = abl[i].mData {
+                memset(ptr, 0, Int(abl[i].mDataByteSize))
             }
         }
     }
@@ -477,31 +690,18 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             stopCaptureEngine()
         }
 
-        let targetRate = deviceNominalSampleRate(deviceID) ?? currentGraphSampleRate
-        setupOutputGraph(sampleRate: targetRate)
+        setupOutputPipeline(for: deviceID)
         applyBands(bands)
 
-        if wasPlayingFile, let file = audioFile {
-            outputEngine.disconnectNodeOutput(playerNode)
-            outputEngine.connect(playerNode, to: inputMixer, format: file.processingFormat)
+        if wasPlayingFile, audioFile != nil {
+            scheduleFileFromStart()
             playerNode.play()
+            if startOutputIO(on: deviceID) {
+                isPlaying = true
+            }
         } else if wasCapturing {
             startSystemCapture()
         }
-    }
-
-    private func applyOutputDeviceSelection() {
-        guard selectedOutputDeviceID != 0,
-              let outputAU = outputEngine.outputNode.audioUnit else { return }
-        var devID = selectedOutputDeviceID
-        AudioUnitSetProperty(
-            outputAU,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &devID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
     }
 
     // MARK: - Playback & BlackHole Capture
@@ -514,15 +714,14 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             let file = try AVAudioFile(forReading: url)
             audioFile = file
             loadedFileName = url.lastPathComponent
-            if !outputEngine.isRunning {
-                try outputEngine.start()
-            }
-            outputEngine.disconnectNodeOutput(playerNode)
-            outputEngine.connect(playerNode, to: inputMixer, format: file.processingFormat)
+            setupOutputPipeline(for: selectedOutputDeviceID)
+            applyBands(bands)
             scheduleFileFromStart()
             playerNode.play()
-            isPlaying = true
-            statusMessage = "Playing \(url.lastPathComponent) through 20-Band EQ"
+            if startOutputIO(on: selectedOutputDeviceID) {
+                isPlaying = true
+                statusMessage = "Playing \(url.lastPathComponent) through 20-Band EQ"
+            }
         } catch {
             statusMessage = "Could not load file: \(error.localizedDescription)"
         }
@@ -544,9 +743,8 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     func togglePlayPause() {
         if sourceMode == .systemCapture {
             if isPlaying {
-                stopCaptureEngine()
+                stopAllPlayback()
                 restoreSystemOutputIfNeeded()
-                isPlaying = false
                 statusMessage = "System EQ paused (Mac audio restored)"
             } else {
                 startSystemCapture()
@@ -558,6 +756,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             }
             if isPlaying {
                 playerNode.pause()
+                stopOutputIO()
                 isPlaying = false
                 statusMessage = "Paused"
             } else {
@@ -565,8 +764,10 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
                     try? outputEngine.start()
                 }
                 playerNode.play()
-                isPlaying = true
-                statusMessage = "Playing \(loadedFileName ?? "Audio")"
+                if startOutputIO(on: selectedOutputDeviceID) {
+                    isPlaying = true
+                    statusMessage = "Playing \(loadedFileName ?? "Audio")"
+                }
             }
         }
     }
@@ -655,8 +856,13 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     private func beginCapturePipeline() {
         ringBuffer.reset()
 
-        // Step 1: Switch macOS System Default Output to BlackHole 2ch BEFORE starting outputEngine,
-        // remembering the user's real headphones/speakers so we restore them cleanly when paused/closed.
+        // Step 1: Rebuild manual-rendering DSP graph at the hardware output device's exact sample rate
+        // and start direct CoreAudio output on the user's headphones/speakers.
+        setupOutputPipeline(for: selectedOutputDeviceID)
+        applyBands(bands)
+        guard startOutputIO(on: selectedOutputDeviceID) else { return }
+
+        // Step 2: Switch macOS System Default Output to BlackHole 2ch (remembering headphones to restore later)
         if let inputDev = inputDevices.first(where: { $0.id == selectedInputDeviceID }),
            inputDev.isBlackHoleOrVirtual,
            let matchingOut = outputDevices.first(where: { $0.name == inputDev.name }) {
@@ -674,19 +880,10 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             }
         }
 
-        let streamDesc = inputStreamFormat(selectedInputDeviceID)
-        let captureRate = (streamDesc?.mSampleRate ?? 0) > 0
-            ? streamDesc!.mSampleRate
-            : (deviceNominalSampleRate(selectedInputDeviceID) ?? 48000)
-
-        // Step 2: Rebuild and start outputEngine cleanly AFTER system route switch
-        setupOutputGraph(sampleRate: captureRate)
-        applyBands(bands)
-
         let inName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name ?? deviceName(selectedInputDeviceID)
         let outName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name ?? "Output"
 
-        // Step 3: Prefer AVFoundation AVCaptureSession (full TCC audio delivery without zero-filling)
+        // Step 3: Capture via AVFoundation AVCaptureSession converted directly to currentGraphSampleRate
         if let captureDevice = resolveCaptureDevice(for: selectedInputDeviceID, name: inName) {
             do {
                 let session = AVCaptureSession()
@@ -700,7 +897,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
                 let audioOutput = AVCaptureAudioDataOutput()
                 audioOutput.audioSettings = [
                     AVFormatIDKey: kAudioFormatLinearPCM,
-                    AVSampleRateKey: captureRate,
+                    AVSampleRateKey: currentGraphSampleRate,
                     AVNumberOfChannelsKey: 2,
                     AVLinearPCMBitDepthKey: 32,
                     AVLinearPCMIsFloatKey: true,
@@ -725,14 +922,14 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
                 statusMessage = "Live EQ: \(inName) → \(outName)"
                 return
             } catch {
-                // Fall through to raw CoreAudio IOProc fallback if AVCaptureSession fails
                 captureSession = nil
                 isCaptureActive = false
             }
         }
 
-        // Step 4: Fallback to direct CoreAudio IOProc
-        if let flags = streamDesc?.mFormatFlags {
+        // Step 4: Fallback direct CoreAudio input IOProc
+        let inASBD = streamFormat(selectedInputDeviceID, scope: kAudioDevicePropertyScopeInput)
+        if let flags = inASBD?.mFormatFlags {
             captureIsNonInterleaved = (flags & kAudioFormatFlagIsNonInterleaved) != 0
         } else {
             captureIsNonInterleaved = false
@@ -742,8 +939,9 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         let clientPtr = Unmanaged.passUnretained(self).toOpaque()
         let createErr = AudioDeviceCreateIOProcID(selectedInputDeviceID, captureIOProc, clientPtr, &procID)
         guard createErr == noErr, let validProcID = procID else {
-            statusMessage = "Failed opening \(inName) (err \(createErr))"
+            stopOutputIO()
             restoreSystemOutputIfNeeded()
+            statusMessage = "Failed opening \(inName) (err \(createErr))"
             return
         }
 
@@ -754,6 +952,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         let startErr = AudioDeviceStart(selectedInputDeviceID, validProcID)
         guard startErr == noErr else {
             stopCaptureEngine()
+            stopOutputIO()
             restoreSystemOutputIfNeeded()
             statusMessage = "Failed starting capture on \(inName) (err \(startErr))"
             return
@@ -857,6 +1056,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     private func stopAllPlayback() {
         stopCaptureEngine()
         playerNode.stop()
+        stopOutputIO()
         isPlaying = false
     }
 
@@ -913,32 +1113,44 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         outputEngine.mainMixerNode.outputVolume = Float(max(0.0, min(1.0, masterVolume)))
     }
 
-    // MARK: - Real-Time FFT Spectrum Analyzer
+    // MARK: - Real-Time 30 Hz FFT Spectrum Analyzer
 
-    private func processSpectrum(_ buffer: AVAudioPCMBuffer) {
-        guard let fftSetup, let channelData = buffer.floatChannelData else { return }
-        let frameCount = Int(buffer.frameLength)
-        let n = min(frameCount, fftSize)
-        if n < 256 { return }
+    private func startSpectrumTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: spectrumQueue)
+        timer.schedule(deadline: .now() + .milliseconds(33), repeating: .milliseconds(33))
+        timer.setEventHandler { [weak self] in
+            self?.tickSpectrum()
+        }
+        timer.resume()
+        spectrumTimer = timer
+    }
 
-        let ch0 = channelData[0]
-        let ch1 = buffer.format.channelCount > 1 ? channelData[1] : ch0
-
-        var peak: Float = 0
-        var mono = [Float](repeating: 0, count: fftSize)
-        for i in 0..<n {
-            let l = ch0[i]
-            let r = ch1[i]
-            peak = max(peak, max(abs(l), abs(r)))
-            mono[i] = 0.5 * (l + r)
+    private func tickSpectrum() {
+        guard isPlaying, let fftSetup else {
+            DispatchQueue.main.async {
+                if self.hasLiveSignal || self.peakDbfs > -59 {
+                    self.hasLiveSignal = false
+                    self.peakDbfs = -60
+                    self.spectrumBins = [Float](repeating: 0, count: Self.spectrumBinCount)
+                }
+            }
+            return
         }
 
-        vDSP_vmul(mono, 1, hannWindow, 1, &mono, 1, vDSP_Length(fftSize))
+        spectrumBuffer.readLatest(into: &fftMonoScratch)
+
+        var peak: Float = 0
+        for i in 0..<fftSize {
+            let s = abs(fftMonoScratch[i])
+            if s > peak { peak = s }
+        }
+
+        vDSP_vmul(fftMonoScratch, 1, hannWindow, 1, &fftMonoScratch, 1, vDSP_Length(fftSize))
 
         let halfN = fftSize / 2
         for i in 0..<halfN {
-            fftReal[i] = mono[2 * i]
-            fftImag[i] = mono[2 * i + 1]
+            fftReal[i] = fftMonoScratch[2 * i]
+            fftImag[i] = fftMonoScratch[2 * i + 1]
         }
 
         fftReal.withUnsafeMutableBufferPointer { rBuf in
@@ -949,7 +1161,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             }
         }
 
-        let sampleRate = Float(max(8000.0, buffer.format.sampleRate))
+        let sampleRate = Float(max(8000.0, currentGraphSampleRate))
         let nyquist = sampleRate / 2.0
 
         var nextBins = [Float](repeating: 0, count: Self.spectrumBinCount)
