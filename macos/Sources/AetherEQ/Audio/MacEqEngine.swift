@@ -2,6 +2,7 @@ import Accelerate
 import AudioToolbox
 import AVFoundation
 import CoreAudio
+import CoreMedia
 import Foundation
 import os
 
@@ -125,7 +126,7 @@ private final class StereoRingBuffer {
     }
 }
 
-final class MacEqEngine: ObservableObject {
+final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     static let spectrumBinCount = 64
 
     @Published var inputDevices: [MacAudioDevice] = []
@@ -157,10 +158,15 @@ final class MacEqEngine: ObservableObject {
         )
     )
 
-    // CoreAudio IOProc state for direct hardware/BlackHole capture
+    // Primary TCC-friendly AVFoundation capture session (BlackHole 2ch / virtual & hardware inputs)
+    private var captureSession: AVCaptureSession?
+    private let captureQueue = DispatchQueue(label: "com.aethereq.capture", qos: .userInteractive)
+
+    // Fallback CoreAudio IOProc state (used only if AVCaptureDevice doesn't expose the AudioDeviceID)
     private var activeCaptureDeviceID: AudioDeviceID = 0
     private var captureIOProcID: AudioDeviceIOProcID?
     private var captureIsNonInterleaved: Bool = false
+
     private var isCaptureActive: Bool = false
     private var previousSystemOutputID: AudioDeviceID = 0
     private var currentGraphSampleRate: Double = 48000
@@ -194,7 +200,7 @@ final class MacEqEngine: ObservableObject {
         return noErr
     }
 
-    init() {
+    override init() {
         self.fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         var win = [Float](repeating: 0, count: fftSize)
         vDSP_hann_window(&win, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
@@ -208,6 +214,8 @@ final class MacEqEngine: ObservableObject {
         self.logFreqs = (0..<Self.spectrumBinCount).map { i in
             Float(pow(10.0, minLog + (Double(i) / Double(Self.spectrumBinCount - 1)) * (maxLog - minLog)))
         }
+
+        super.init()
 
         refreshDevicesSync()
         installDeviceChangeListener()
@@ -339,6 +347,22 @@ final class MacEqEngine: ObservableObject {
         return "Audio Device \(deviceID)"
     }
 
+    private func deviceUID(_ deviceID: AudioDeviceID) -> String? {
+        guard deviceID != 0 else { return nil }
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uid)
+        if status == noErr, let str = uid?.takeRetainedValue() {
+            return str as String
+        }
+        return nil
+    }
+
     private func deviceNominalSampleRate(_ deviceID: AudioDeviceID) -> Double? {
         guard deviceID != 0 else { return nil }
         var rate: Float64 = 0
@@ -390,6 +414,9 @@ final class MacEqEngine: ObservableObject {
         outputEngine.stop()
         outputEngine.reset()
 
+        // Bind hardware output device BEFORE connecting graph nodes so AVAudioEngine negotiates formats cleanly
+        applyOutputDeviceSelection()
+
         let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
 
         let source = AVAudioSourceNode(format: stereoFormat) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
@@ -421,8 +448,7 @@ final class MacEqEngine: ObservableObject {
         outputEngine.connect(inputMixer, to: eqUnit, format: stereoFormat)
         outputEngine.connect(eqUnit, to: limiterUnit, format: stereoFormat)
         outputEngine.connect(limiterUnit, to: outputEngine.mainMixerNode, format: stereoFormat)
-
-        applyOutputDeviceSelection()
+        outputEngine.connect(outputEngine.mainMixerNode, to: outputEngine.outputNode, format: nil)
 
         limiterUnit.removeTap(onBus: 0)
         limiterUnit.installTap(onBus: 0, bufferSize: AVAudioFrameCount(fftSize), format: stereoFormat) { [weak self] buffer, _ in
@@ -478,7 +504,7 @@ final class MacEqEngine: ObservableObject {
         )
     }
 
-    // MARK: - Playback & Direct CoreAudio BlackHole Capture
+    // MARK: - Playback & BlackHole Capture
 
     func loadLocalFile(url: URL) {
         stopAllPlayback()
@@ -571,8 +597,6 @@ final class MacEqEngine: ObservableObject {
            selectedOut.isBlackHoleOrVirtual || selectedOut.id == selectedInputDeviceID {
             if let realOut = outputDevices.first(where: { !$0.isBlackHoleOrVirtual && $0.id != selectedInputDeviceID }) {
                 selectedOutputDeviceID = realOut.id
-                setupOutputGraph(sampleRate: deviceNominalSampleRate(realOut.id) ?? currentGraphSampleRate)
-                applyBands(bands)
             }
         }
 
@@ -584,14 +608,14 @@ final class MacEqEngine: ObservableObject {
         let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         switch authStatus {
         case .authorized:
-            beginCoreAudioCapture()
+            beginCapturePipeline()
         case .notDetermined:
             statusMessage = "Click Allow so AetherEQ can capture audio from BlackHole 2ch…"
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if granted {
-                        self.beginCoreAudioCapture()
+                        self.beginCapturePipeline()
                     } else {
                         self.statusMessage = "Audio Input permission denied — allow AetherEQ in System Settings → Privacy & Security → Microphone"
                     }
@@ -602,11 +626,37 @@ final class MacEqEngine: ObservableObject {
         }
     }
 
-    private func beginCoreAudioCapture() {
+    private func resolveCaptureDevice(for audioDeviceID: AudioDeviceID, name: String) -> AVCaptureDevice? {
+        if let uid = deviceUID(audioDeviceID), let exact = AVCaptureDevice(uniqueID: uid) {
+            return exact
+        }
+        if #available(macOS 14.0, *) {
+            let discovery = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.microphone, .external],
+                mediaType: .audio,
+                position: .unspecified
+            )
+            if let match = discovery.devices.first(where: { $0.localizedName == name || $0.localizedName.contains("BlackHole") }) {
+                return match
+            }
+        } else {
+            let discovery = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.builtInMicrophone, .externalUnknown],
+                mediaType: .audio,
+                position: .unspecified
+            )
+            if let match = discovery.devices.first(where: { $0.localizedName == name || $0.localizedName.contains("BlackHole") }) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    private func beginCapturePipeline() {
         ringBuffer.reset()
 
-        // If capturing from BlackHole 2ch, automatically switch macOS System Default Output to BlackHole 2ch
-        // and remember the user's real headphones/speakers so we restore them cleanly when paused/closed.
+        // Step 1: Switch macOS System Default Output to BlackHole 2ch BEFORE starting outputEngine,
+        // remembering the user's real headphones/speakers so we restore them cleanly when paused/closed.
         if let inputDev = inputDevices.first(where: { $0.id == selectedInputDeviceID }),
            inputDev.isBlackHoleOrVirtual,
            let matchingOut = outputDevices.first(where: { $0.name == inputDev.name }) {
@@ -629,29 +679,70 @@ final class MacEqEngine: ObservableObject {
             ? streamDesc!.mSampleRate
             : (deviceNominalSampleRate(selectedInputDeviceID) ?? 48000)
 
+        // Step 2: Rebuild and start outputEngine cleanly AFTER system route switch
+        setupOutputGraph(sampleRate: captureRate)
+        applyBands(bands)
+
+        let inName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name ?? deviceName(selectedInputDeviceID)
+        let outName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name ?? "Output"
+
+        // Step 3: Prefer AVFoundation AVCaptureSession (full TCC audio delivery without zero-filling)
+        if let captureDevice = resolveCaptureDevice(for: selectedInputDeviceID, name: inName) {
+            do {
+                let session = AVCaptureSession()
+                session.beginConfiguration()
+                let devInput = try AVCaptureDeviceInput(device: captureDevice)
+                guard session.canAddInput(devInput) else {
+                    throw NSError(domain: "AetherEQ", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cannot attach \(inName) input"])
+                }
+                session.addInput(devInput)
+
+                let audioOutput = AVCaptureAudioDataOutput()
+                audioOutput.audioSettings = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: captureRate,
+                    AVNumberOfChannelsKey: 2,
+                    AVLinearPCMBitDepthKey: 32,
+                    AVLinearPCMIsFloatKey: true,
+                    AVLinearPCMIsNonInterleaved: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                ]
+                audioOutput.setSampleBufferDelegate(self, queue: captureQueue)
+                guard session.canAddOutput(audioOutput) else {
+                    throw NSError(domain: "AetherEQ", code: -2, userInfo: [NSLocalizedDescriptionKey: "Cannot attach audio output tap"])
+                }
+                session.addOutput(audioOutput)
+                session.commitConfiguration()
+
+                self.captureSession = session
+                self.isCaptureActive = true
+                self.isPlaying = true
+
+                captureQueue.async {
+                    session.startRunning()
+                }
+
+                statusMessage = "Live EQ: \(inName) → \(outName)"
+                return
+            } catch {
+                // Fall through to raw CoreAudio IOProc fallback if AVCaptureSession fails
+                captureSession = nil
+                isCaptureActive = false
+            }
+        }
+
+        // Step 4: Fallback to direct CoreAudio IOProc
         if let flags = streamDesc?.mFormatFlags {
             captureIsNonInterleaved = (flags & kAudioFormatFlagIsNonInterleaved) != 0
         } else {
             captureIsNonInterleaved = false
         }
 
-        if abs(currentGraphSampleRate - captureRate) > 1.0 {
-            setupOutputGraph(sampleRate: captureRate)
-            applyBands(bands)
-        } else if !outputEngine.isRunning {
-            do {
-                try outputEngine.start()
-            } catch {
-                statusMessage = "Output engine failed: \(error.localizedDescription)"
-                return
-            }
-        }
-
         var procID: AudioDeviceIOProcID?
         let clientPtr = Unmanaged.passUnretained(self).toOpaque()
         let createErr = AudioDeviceCreateIOProcID(selectedInputDeviceID, captureIOProc, clientPtr, &procID)
         guard createErr == noErr, let validProcID = procID else {
-            statusMessage = "Failed opening \(deviceName(selectedInputDeviceID)) (err \(createErr))"
+            statusMessage = "Failed opening \(inName) (err \(createErr))"
             restoreSystemOutputIfNeeded()
             return
         }
@@ -664,14 +755,47 @@ final class MacEqEngine: ObservableObject {
         guard startErr == noErr else {
             stopCaptureEngine()
             restoreSystemOutputIfNeeded()
-            statusMessage = "Failed starting capture on \(deviceName(selectedInputDeviceID)) (err \(startErr))"
+            statusMessage = "Failed starting capture on \(inName) (err \(startErr))"
             return
         }
 
         isPlaying = true
-        let inName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name ?? "Input"
-        let outName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name ?? "Output"
         statusMessage = "Live EQ: \(inName) → \(outName)"
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard isCaptureActive else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var audioBufferList = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 0, mData: nil)
+        )
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: &audioBufferList,
+            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let buf = audioBufferList.mBuffers
+        guard let mData = buf.mData else { return }
+        let ptr = mData.assumingMemoryBound(to: Float.self)
+        let ch = max(1, Int(buf.mNumberChannels))
+        let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+        let frames = totalFloats / ch
+        guard frames > 0 else { return }
+
+        if ch == 1 {
+            ringBuffer.pushMono(ptr: ptr, count: frames)
+        } else {
+            ringBuffer.pushInterleaved(ptr: ptr, channels: ch, count: frames)
+        }
     }
 
     private func handleCoreAudioInput(_ inputData: UnsafePointer<AudioBufferList>) {
@@ -711,6 +835,16 @@ final class MacEqEngine: ObservableObject {
 
     private func stopCaptureEngine() {
         isCaptureActive = false
+
+        if let session = captureSession {
+            captureSession = nil
+            captureQueue.async {
+                if session.isRunning {
+                    session.stopRunning()
+                }
+            }
+        }
+
         if let procID = captureIOProcID, activeCaptureDeviceID != 0 {
             AudioDeviceStop(activeCaptureDeviceID, procID)
             AudioDeviceDestroyIOProcID(activeCaptureDeviceID, procID)

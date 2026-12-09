@@ -16,6 +16,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("CoreMedia"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit")
