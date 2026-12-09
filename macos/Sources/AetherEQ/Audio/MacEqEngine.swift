@@ -45,6 +45,16 @@ private final class StereoRingBuffer {
         os_unfair_lock_unlock(&lock)
     }
 
+    private func trimIfDriftedLocked() {
+        let maxLatencyFrames = 12288
+        let targetLatencyFrames = 2048
+        if available > maxLatencyFrames {
+            let drop = available - targetLatencyFrames
+            readIndex = (readIndex + drop) % capacity
+            available = targetLatencyFrames
+        }
+    }
+
     func push(leftPtr: UnsafePointer<Float>, rightPtr: UnsafePointer<Float>, count: Int) {
         os_unfair_lock_lock(&lock)
         for i in 0..<count {
@@ -57,6 +67,41 @@ private final class StereoRingBuffer {
                 readIndex = (readIndex + 1) % capacity
             }
         }
+        trimIfDriftedLocked()
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func pushMono(ptr: UnsafePointer<Float>, count: Int) {
+        os_unfair_lock_lock(&lock)
+        for i in 0..<count {
+            let s = ptr[i]
+            left[writeIndex] = s
+            right[writeIndex] = s
+            writeIndex = (writeIndex + 1) % capacity
+            if available < capacity {
+                available += 1
+            } else {
+                readIndex = (readIndex + 1) % capacity
+            }
+        }
+        trimIfDriftedLocked()
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func pushInterleaved(ptr: UnsafePointer<Float>, channels: Int, count: Int) {
+        os_unfair_lock_lock(&lock)
+        for i in 0..<count {
+            let base = i * channels
+            left[writeIndex] = ptr[base]
+            right[writeIndex] = channels > 1 ? ptr[base + 1] : ptr[base]
+            writeIndex = (writeIndex + 1) % capacity
+            if available < capacity {
+                available += 1
+            } else {
+                readIndex = (readIndex + 1) % capacity
+            }
+        }
+        trimIfDriftedLocked()
         os_unfair_lock_unlock(&lock)
     }
 
@@ -98,7 +143,6 @@ final class MacEqEngine: ObservableObject {
     @Published var hasLiveSignal: Bool = false
 
     private let outputEngine = AVAudioEngine()
-    private var captureEngine: AVAudioEngine?
     private let playerNode = AVAudioPlayerNode()
     private let inputMixer = AVAudioMixerNode()
     private var liveSourceNode: AVAudioSourceNode?
@@ -113,9 +157,16 @@ final class MacEqEngine: ObservableObject {
         )
     )
 
+    // CoreAudio IOProc state for direct hardware/BlackHole capture
+    private var activeCaptureDeviceID: AudioDeviceID = 0
+    private var captureIOProcID: AudioDeviceIOProcID?
+    private var captureIsNonInterleaved: Bool = false
+    private var isCaptureActive: Bool = false
+    private var previousSystemOutputID: AudioDeviceID = 0
+    private var currentGraphSampleRate: Double = 48000
+
     private let ringBuffer = StereoRingBuffer()
     private var audioFile: AVAudioFile?
-    private var fileTimer: Timer?
     private var lastSignalTime: CFAbsoluteTime = 0
 
     // FFT setup (2048-point real FFT via Accelerate)
@@ -136,6 +187,13 @@ final class MacEqEngine: ObservableObject {
     private var limiterEnabled: Bool = true
     private var masterVolume: Double = 0.85
 
+    private let captureIOProc: AudioDeviceIOProc = { _, _, inInputData, _, _, _, inClientData in
+        guard let inClientData else { return noErr }
+        let engine = Unmanaged<MacEqEngine>.fromOpaque(inClientData).takeUnretainedValue()
+        engine.handleCoreAudioInput(inInputData)
+        return noErr
+    }
+
     init() {
         self.fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         var win = [Float](repeating: 0, count: fftSize)
@@ -151,23 +209,30 @@ final class MacEqEngine: ObservableObject {
             Float(pow(10.0, minLog + (Double(i) / Double(Self.spectrumBinCount - 1)) * (maxLog - minLog)))
         }
 
-        refreshDevices()
+        refreshDevicesSync()
         installDeviceChangeListener()
-        setupOutputGraph(sampleRate: 48000)
+        setupOutputGraph(sampleRate: deviceNominalSampleRate(selectedOutputDeviceID) ?? 48000)
         applyBands(bands)
     }
 
     deinit {
         stopCaptureEngine()
+        restoreSystemOutputIfNeeded()
         outputEngine.stop()
         if let fftSetup {
             vDSP_destroy_fftsetup(fftSetup)
         }
     }
 
-    // MARK: - CoreAudio Device Enumeration
+    // MARK: - CoreAudio Device Enumeration & System Routing
 
     func refreshDevices() {
+        DispatchQueue.main.async {
+            self.refreshDevicesSync()
+        }
+    }
+
+    private func refreshDevicesSync() {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -194,15 +259,19 @@ final class MacEqEngine: ObservableObject {
         let outputs = all.filter { $0.outputChannels > 0 }
         let defaultOut = defaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
 
-        DispatchQueue.main.async {
-            self.inputDevices = inputs
-            self.outputDevices = outputs
-            if self.selectedOutputDeviceID == 0 || !outputs.contains(where: { $0.id == self.selectedOutputDeviceID }) {
-                self.selectedOutputDeviceID = defaultOut != 0 ? defaultOut : (outputs.first?.id ?? 0)
-            }
-            if self.selectedInputDeviceID == 0 || !inputs.contains(where: { $0.id == self.selectedInputDeviceID }) {
-                self.selectedInputDeviceID = inputs.first(where: { $0.isBlackHoleOrVirtual })?.id ?? (inputs.first?.id ?? 0)
-            }
+        self.inputDevices = inputs
+        self.outputDevices = outputs
+
+        // Prefer a real physical output device (headphones / speakers) so AetherEQ never feeds back into BlackHole
+        let currentOutValid = outputs.first(where: { $0.id == self.selectedOutputDeviceID })
+        if currentOutValid == nil || (self.sourceMode == .systemCapture && currentOutValid?.isBlackHoleOrVirtual == true) {
+            let physicalDefault = outputs.first(where: { $0.id == defaultOut && !$0.isBlackHoleOrVirtual })?.id
+            let firstPhysical = outputs.first(where: { !$0.isBlackHoleOrVirtual })?.id
+            self.selectedOutputDeviceID = physicalDefault ?? firstPhysical ?? (defaultOut != 0 ? defaultOut : (outputs.first?.id ?? 0))
+        }
+
+        if self.selectedInputDeviceID == 0 || !inputs.contains(where: { $0.id == self.selectedInputDeviceID }) {
+            self.selectedInputDeviceID = inputs.first(where: { $0.isBlackHoleOrVirtual })?.id ?? (inputs.first?.id ?? 0)
         }
     }
 
@@ -213,7 +282,7 @@ final class MacEqEngine: ObservableObject {
             mElement: kAudioObjectPropertyElementMain
         )
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main) { [weak self] _, _ in
-            self?.refreshDevices()
+            self?.refreshDevicesSync()
         }
     }
 
@@ -229,6 +298,32 @@ final class MacEqEngine: ObservableObject {
         return devID
     }
 
+    @discardableResult
+    private func setDefaultSystemOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != 0 else { return false }
+        var devID = deviceID
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        return AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            UInt32(MemoryLayout<AudioDeviceID>.size),
+            &devID
+        ) == noErr
+    }
+
+    func restoreSystemOutputIfNeeded() {
+        if previousSystemOutputID != 0 {
+            _ = setDefaultSystemOutputDevice(previousSystemOutputID)
+            previousSystemOutputID = 0
+        }
+    }
+
     private func deviceName(_ deviceID: AudioDeviceID) -> String {
         var name: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -242,6 +337,35 @@ final class MacEqEngine: ObservableObject {
             return str as String
         }
         return "Audio Device \(deviceID)"
+    }
+
+    private func deviceNominalSampleRate(_ deviceID: AudioDeviceID) -> Double? {
+        guard deviceID != 0 else { return nil }
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate) == noErr, rate > 0 else {
+            return nil
+        }
+        return rate
+    }
+
+    private func inputStreamFormat(_ deviceID: AudioDeviceID) -> AudioStreamBasicDescription? {
+        var asbd = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &asbd) == noErr else {
+            return nil
+        }
+        return asbd
     }
 
     private func channelCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
@@ -262,6 +386,7 @@ final class MacEqEngine: ObservableObject {
     // MARK: - Output Audio Graph (Player + Live Source -> 20-Band EQ -> Limiter -> Output)
 
     private func setupOutputGraph(sampleRate: Double) {
+        currentGraphSampleRate = sampleRate
         outputEngine.stop()
         outputEngine.reset()
 
@@ -294,13 +419,13 @@ final class MacEqEngine: ObservableObject {
         outputEngine.connect(playerNode, to: inputMixer, format: nil)
         outputEngine.connect(source, to: inputMixer, format: stereoFormat)
         outputEngine.connect(inputMixer, to: eqUnit, format: stereoFormat)
-        outputEngine.connect(eqUnit, to: limiterUnit, format: nil)
-        outputEngine.connect(limiterUnit, to: outputEngine.mainMixerNode, format: nil)
+        outputEngine.connect(eqUnit, to: limiterUnit, format: stereoFormat)
+        outputEngine.connect(limiterUnit, to: outputEngine.mainMixerNode, format: stereoFormat)
 
         applyOutputDeviceSelection()
 
         limiterUnit.removeTap(onBus: 0)
-        limiterUnit.installTap(onBus: 0, bufferSize: AVAudioFrameCount(fftSize), format: nil) { [weak self] buffer, _ in
+        limiterUnit.installTap(onBus: 0, bufferSize: AVAudioFrameCount(fftSize), format: stereoFormat) { [weak self] buffer, _ in
             self?.processSpectrum(buffer)
         }
 
@@ -322,17 +447,20 @@ final class MacEqEngine: ObservableObject {
         if wasPlayingFile {
             playerNode.pause()
         }
-        outputEngine.stop()
-        applyOutputDeviceSelection()
-        do {
-            try outputEngine.start()
-            if wasPlayingFile {
-                playerNode.play()
-            } else if wasCapturing {
-                startSystemCapture()
-            }
-        } catch {
-            statusMessage = "Failed switching output: \(error.localizedDescription)"
+        if wasCapturing {
+            stopCaptureEngine()
+        }
+
+        let targetRate = deviceNominalSampleRate(deviceID) ?? currentGraphSampleRate
+        setupOutputGraph(sampleRate: targetRate)
+        applyBands(bands)
+
+        if wasPlayingFile, let file = audioFile {
+            outputEngine.disconnectNodeOutput(playerNode)
+            outputEngine.connect(playerNode, to: inputMixer, format: file.processingFormat)
+            playerNode.play()
+        } else if wasCapturing {
+            startSystemCapture()
         }
     }
 
@@ -350,10 +478,11 @@ final class MacEqEngine: ObservableObject {
         )
     }
 
-    // MARK: - Playback & System Audio Capture
+    // MARK: - Playback & Direct CoreAudio BlackHole Capture
 
     func loadLocalFile(url: URL) {
         stopAllPlayback()
+        restoreSystemOutputIfNeeded()
         sourceMode = .localFile
         do {
             let file = try AVAudioFile(forReading: url)
@@ -390,8 +519,9 @@ final class MacEqEngine: ObservableObject {
         if sourceMode == .systemCapture {
             if isPlaying {
                 stopCaptureEngine()
+                restoreSystemOutputIfNeeded()
                 isPlaying = false
-                statusMessage = "System audio pass-through paused"
+                statusMessage = "System EQ paused (Mac audio restored)"
             } else {
                 startSystemCapture()
             }
@@ -421,6 +551,7 @@ final class MacEqEngine: ObservableObject {
         if mode == .systemCapture {
             startSystemCapture()
         } else {
+            restoreSystemOutputIfNeeded()
             statusMessage = loadedFileName != nil ? "Ready: \(loadedFileName!)" : "Load an audio file to play"
         }
     }
@@ -428,69 +559,164 @@ final class MacEqEngine: ObservableObject {
     func startSystemCapture() {
         stopAllPlayback()
         sourceMode = .systemCapture
-        ringBuffer.reset()
+        refreshDevicesSync()
 
         guard selectedInputDeviceID != 0 else {
             statusMessage = "No input device found (install BlackHole 2ch for Spotify/YouTube)"
             return
         }
+
+        // Ensure Output is a real physical device (never BlackHole itself!)
+        if let selectedOut = outputDevices.first(where: { $0.id == selectedOutputDeviceID }),
+           selectedOut.isBlackHoleOrVirtual || selectedOut.id == selectedInputDeviceID {
+            if let realOut = outputDevices.first(where: { !$0.isBlackHoleOrVirtual && $0.id != selectedInputDeviceID }) {
+                selectedOutputDeviceID = realOut.id
+                setupOutputGraph(sampleRate: deviceNominalSampleRate(realOut.id) ?? currentGraphSampleRate)
+                applyBands(bands)
+            }
+        }
+
         if selectedInputDeviceID == selectedOutputDeviceID {
-            statusMessage = "Input and Output cannot be the same device (would cause feedback loop)"
+            statusMessage = "Pick different In (BlackHole 2ch) and Out (Headphones / Speakers)"
             return
         }
 
-        let cap = AVAudioEngine()
-        if let inputAU = cap.inputNode.audioUnit {
-            var devID = selectedInputDeviceID
-            AudioUnitSetProperty(
-                inputAU,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                1,
-                &devID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
+        let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch authStatus {
+        case .authorized:
+            beginCoreAudioCapture()
+        case .notDetermined:
+            statusMessage = "Click Allow so AetherEQ can capture audio from BlackHole 2ch…"
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if granted {
+                        self.beginCoreAudioCapture()
+                    } else {
+                        self.statusMessage = "Audio Input permission denied — allow AetherEQ in System Settings → Privacy & Security → Microphone"
+                    }
+                }
+            }
+        default:
+            statusMessage = "Allow AetherEQ in System Settings → Privacy & Security → Microphone"
+        }
+    }
+
+    private func beginCoreAudioCapture() {
+        ringBuffer.reset()
+
+        // If capturing from BlackHole 2ch, automatically switch macOS System Default Output to BlackHole 2ch
+        // and remember the user's real headphones/speakers so we restore them cleanly when paused/closed.
+        if let inputDev = inputDevices.first(where: { $0.id == selectedInputDeviceID }),
+           inputDev.isBlackHoleOrVirtual,
+           let matchingOut = outputDevices.first(where: { $0.name == inputDev.name }) {
+            let currentSysOut = defaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
+            if currentSysOut != matchingOut.id {
+                if previousSystemOutputID == 0,
+                   let sysOutObj = outputDevices.first(where: { $0.id == currentSysOut }),
+                   !sysOutObj.isBlackHoleOrVirtual {
+                    previousSystemOutputID = currentSysOut
+                } else if previousSystemOutputID == 0,
+                          let fallbackReal = outputDevices.first(where: { !$0.isBlackHoleOrVirtual }) {
+                    previousSystemOutputID = fallbackReal.id
+                }
+                _ = setDefaultSystemOutputDevice(matchingOut.id)
+            }
         }
 
-        let hwFormat = cap.inputNode.inputFormat(forBus: 0)
-        guard hwFormat.channelCount > 0, hwFormat.sampleRate > 0 else {
-            statusMessage = "Selected input has no active channels or lacks Microphone permission"
-            return
+        let streamDesc = inputStreamFormat(selectedInputDeviceID)
+        let captureRate = (streamDesc?.mSampleRate ?? 0) > 0
+            ? streamDesc!.mSampleRate
+            : (deviceNominalSampleRate(selectedInputDeviceID) ?? 48000)
+
+        if let flags = streamDesc?.mFormatFlags {
+            captureIsNonInterleaved = (flags & kAudioFormatFlagIsNonInterleaved) != 0
+        } else {
+            captureIsNonInterleaved = false
         }
 
-        if abs(outputEngine.outputNode.outputFormat(forBus: 0).sampleRate - hwFormat.sampleRate) > 1 {
-            setupOutputGraph(sampleRate: hwFormat.sampleRate)
+        if abs(currentGraphSampleRate - captureRate) > 1.0 {
+            setupOutputGraph(sampleRate: captureRate)
             applyBands(bands)
         } else if !outputEngine.isRunning {
-            try? outputEngine.start()
+            do {
+                try outputEngine.start()
+            } catch {
+                statusMessage = "Output engine failed: \(error.localizedDescription)"
+                return
+            }
         }
 
-        cap.inputNode.installTap(onBus: 0, bufferSize: 512, format: hwFormat) { [weak self] pcm, _ in
-            guard let self, let data = pcm.floatChannelData else { return }
-            let count = Int(pcm.frameLength)
-            let left = data[0]
-            let right = pcm.format.channelCount > 1 ? data[1] : data[0]
-            self.ringBuffer.push(leftPtr: left, rightPtr: right, count: count)
+        var procID: AudioDeviceIOProcID?
+        let clientPtr = Unmanaged.passUnretained(self).toOpaque()
+        let createErr = AudioDeviceCreateIOProcID(selectedInputDeviceID, captureIOProc, clientPtr, &procID)
+        guard createErr == noErr, let validProcID = procID else {
+            statusMessage = "Failed opening \(deviceName(selectedInputDeviceID)) (err \(createErr))"
+            restoreSystemOutputIfNeeded()
+            return
         }
 
-        do {
-            cap.prepare()
-            try cap.start()
-            captureEngine = cap
-            isPlaying = true
-            let inName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name ?? "Input"
-            let outName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name ?? "Output"
-            statusMessage = "Live EQ: \(inName) → \(outName)"
-        } catch {
+        activeCaptureDeviceID = selectedInputDeviceID
+        captureIOProcID = validProcID
+        isCaptureActive = true
+
+        let startErr = AudioDeviceStart(selectedInputDeviceID, validProcID)
+        guard startErr == noErr else {
             stopCaptureEngine()
-            statusMessage = "Capture failed: \(error.localizedDescription)"
+            restoreSystemOutputIfNeeded()
+            statusMessage = "Failed starting capture on \(deviceName(selectedInputDeviceID)) (err \(startErr))"
+            return
+        }
+
+        isPlaying = true
+        let inName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name ?? "Input"
+        let outName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name ?? "Output"
+        statusMessage = "Live EQ: \(inName) → \(outName)"
+    }
+
+    private func handleCoreAudioInput(_ inputData: UnsafePointer<AudioBufferList>) {
+        guard isCaptureActive else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+        guard abl.count > 0 else { return }
+
+        if captureIsNonInterleaved {
+            if abl.count >= 2,
+               let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+               let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                let frames = Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size
+                if frames > 0 {
+                    ringBuffer.push(leftPtr: lPtr, rightPtr: rPtr, count: frames)
+                }
+            } else if let mPtr = abl[0].mData?.assumingMemoryBound(to: Float.self) {
+                let frames = Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size
+                if frames > 0 {
+                    ringBuffer.pushMono(ptr: mPtr, count: frames)
+                }
+            }
+        } else {
+            let buf = abl[0]
+            guard let ptr = buf.mData?.assumingMemoryBound(to: Float.self) else { return }
+            let ch = max(1, Int(buf.mNumberChannels))
+            let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+            let frames = totalFloats / ch
+            if frames > 0 {
+                if ch == 1 {
+                    ringBuffer.pushMono(ptr: ptr, count: frames)
+                } else {
+                    ringBuffer.pushInterleaved(ptr: ptr, channels: ch, count: frames)
+                }
+            }
         }
     }
 
     private func stopCaptureEngine() {
-        captureEngine?.inputNode.removeTap(onBus: 0)
-        captureEngine?.stop()
-        captureEngine = nil
+        isCaptureActive = false
+        if let procID = captureIOProcID, activeCaptureDeviceID != 0 {
+            AudioDeviceStop(activeCaptureDeviceID, procID)
+            AudioDeviceDestroyIOProcID(activeCaptureDeviceID, procID)
+        }
+        captureIOProcID = nil
+        activeCaptureDeviceID = 0
         ringBuffer.reset()
     }
 
@@ -549,8 +775,8 @@ final class MacEqEngine: ObservableObject {
             }
         }
         let totalDb = bypassed ? 0.0 : (preampDb + autoTrim)
-        let preampLinear = pow(10.0, totalDb / 20.0)
-        outputEngine.mainMixerNode.outputVolume = Float(max(0.0, min(2.5, preampLinear * masterVolume)))
+        eqUnit.globalGain = Float(max(-24.0, min(24.0, totalDb)))
+        outputEngine.mainMixerNode.outputVolume = Float(max(0.0, min(1.0, masterVolume)))
     }
 
     // MARK: - Real-Time FFT Spectrum Analyzer

@@ -11,6 +11,8 @@ import {
   Power,
   RotateCcw,
   ShieldCheck,
+  SkipBack,
+  SkipForward,
   SlidersHorizontal,
   Smartphone,
   Trash2,
@@ -381,16 +383,19 @@ export default function App() {
         ref={player.audioRef}
         onTimeUpdate={() => player.setCurrentTime(player.audioRef.current?.currentTime ?? 0)}
         onLoadedMetadata={() => player.setDuration(player.audioRef.current?.duration ?? 0)}
-        onEnded={() => player.setIsPlaying(false)}
+        onEnded={() => void player.handleTrackEnded()}
         crossOrigin="anonymous"
       />
       <input
         ref={quickFileInputRef}
         type="file"
         accept="audio/*"
+        multiple
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) void player.loadFile(file);
+          if (e.target.files?.length) {
+            void player.addFiles(e.target.files);
+          }
+          e.target.value = '';
         }}
         className="hidden"
       />
@@ -552,40 +557,73 @@ export default function App() {
                 borderColor: theme.border,
               }}
             >
-              <div className="flex items-center gap-3 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!player.isPlaying && player.sourceMode === 'synth') {
-                      void player.startSynth(player.activeSynthId);
-                    } else {
-                      void player.togglePlayPause();
-                    }
-                  }}
-                  aria-label={player.isPlaying ? 'Pause audio monitor' : 'Play audio monitor'}
-                  className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center hover:opacity-90 active:scale-[0.97] transition-all shrink-0 cursor-pointer"
-                  style={{
-                    backgroundColor: theme.primary,
-                    color: theme.bg,
-                  }}
-                >
-                  {player.isPlaying ? (
-                    <Pause className="w-4 h-4 fill-current" />
-                  ) : (
-                    <Play className="w-4 h-4 fill-current ml-0.5" />
-                  )}
-                </button>
+              <div className="flex items-center gap-2.5 min-w-0">
+                {player.sourceMode === 'file' && player.currentTrack?.coverUrl && (
+                  <img
+                    src={player.currentTrack.coverUrl}
+                    alt={player.currentTrack.title}
+                    className="w-11 h-11 rounded-xl object-cover border shrink-0"
+                    style={{ borderColor: theme.border }}
+                  />
+                )}
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void player.prevTrack()}
+                    aria-label="Previous track"
+                    className="min-h-[40px] min-w-[34px] rounded-lg flex items-center justify-center hover:opacity-80 cursor-pointer"
+                    style={{ color: theme.textMuted }}
+                  >
+                    <SkipBack className="w-4 h-4 fill-current" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!player.isPlaying && player.sourceMode === 'synth') {
+                        void player.startSynth(player.activeSynthId);
+                      } else {
+                        void player.togglePlayPause();
+                      }
+                    }}
+                    aria-label={player.isPlaying ? 'Pause audio monitor' : 'Play audio monitor'}
+                    className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center hover:opacity-90 active:scale-[0.97] transition-all shrink-0 cursor-pointer"
+                    style={{
+                      backgroundColor: theme.primary,
+                      color: theme.bg,
+                    }}
+                  >
+                    {player.isPlaying ? (
+                      <Pause className="w-4 h-4 fill-current" />
+                    ) : (
+                      <Play className="w-4 h-4 fill-current ml-0.5" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void player.nextTrack()}
+                    aria-label="Next track"
+                    className="min-h-[40px] min-w-[34px] rounded-lg flex items-center justify-center hover:opacity-80 cursor-pointer"
+                    style={{ color: theme.textMuted }}
+                  >
+                    <SkipForward className="w-4 h-4 fill-current" />
+                  </button>
+                </div>
 
                 <div className="min-w-0">
                   <div className="text-xs font-semibold truncate" style={{ color: theme.text }}>
-                    {player.isPlaying
-                      ? player.sourceMode === 'file' && player.fileInfo
-                        ? `Playing: ${player.fileInfo.name}`
-                        : `Playing: ${activeSynth.title}`
-                      : 'Press Play or load an audio file to hear EQ live'}
+                    {player.sourceMode === 'file' && player.currentTrack
+                      ? player.currentTrack.title
+                      : player.isPlaying
+                        ? activeSynth.title
+                        : 'Press Play or add songs to hear EQ live'}
                   </div>
                   <div className="text-[11px] truncate" style={{ color: theme.textMuted }}>
-                    Web preview equalizes audio inside AetherEQ (use Android APK for Spotify/YouTube)
+                    {player.sourceMode === 'file' && player.currentTrack
+                      ? `${player.currentTrack.artist} · Track ${player.currentTrackIndex + 1}/${player.queue.length}`
+                      : 'Built-in Retro player · 20-Band EQ DSP'}
                   </div>
                 </div>
               </div>
@@ -601,7 +639,7 @@ export default function App() {
                 }}
               >
                 <FolderOpen className="w-3.5 h-3.5" style={{ color: theme.accent }} />
-                <span>Load Audio</span>
+                <span>Add Songs</span>
               </button>
             </div>
 
@@ -1070,16 +1108,26 @@ export default function App() {
               <AudioPlayerPanel
                 sourceMode={player.sourceMode}
                 activeSynthId={player.activeSynthId}
-                fileInfo={player.fileInfo}
+                queue={player.queue}
+                currentTrack={player.currentTrack}
+                currentTrackIndex={player.currentTrackIndex}
                 isPlaying={player.isPlaying}
                 currentTime={player.currentTime}
                 duration={player.duration}
                 masterVolume={masterVolume}
+                shuffle={player.shuffle}
+                repeatMode={player.repeatMode}
                 theme={theme}
                 onMasterVolumeChange={setMasterVolume}
                 onTogglePlayPause={() => void player.togglePlayPause()}
                 onStartSynth={(id) => void player.startSynth(id)}
-                onLoadFile={(file) => void player.loadFile(file)}
+                onAddFiles={(files) => void player.addFiles(files)}
+                onPlayTrackAt={(idx) => void player.playTrackAt(idx)}
+                onRemoveTrack={player.removeTrack}
+                onNextTrack={() => void player.nextTrack()}
+                onPrevTrack={() => void player.prevTrack()}
+                onToggleShuffle={player.toggleShuffle}
+                onCycleRepeat={player.cycleRepeat}
                 onSeek={player.seek}
               />
             </div>

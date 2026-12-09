@@ -30,6 +30,7 @@ struct AetherEQApp: App {
                 }
                 Divider()
                 Button("Quit AetherEQ") {
+                    store.engine.restoreSystemOutputIfNeeded()
                     NSApplication.shared.terminate(nil)
                 }
             }
@@ -308,6 +309,9 @@ private struct ConsoleBody: View {
         .sheet(isPresented: $showBlackHoleGuide) {
             blackHoleGuideSheet
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            engine.restoreSystemOutputIfNeeded()
+        }
     }
 
     private var headerBar: some View {
@@ -316,6 +320,7 @@ private struct ConsoleBody: View {
                 Text("AetherEQ")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundColor(p.primary)
+                    .padding(.leading, 68)
 
                 Button {
                     showPaletteSheet = true
@@ -385,11 +390,16 @@ private struct ConsoleBody: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(engine.statusMessage)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(p.text)
-                    .lineLimit(1)
-                Text("Use Local File directly, or route Spotify/YouTube through BlackHole 2ch → Bluetooth")
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(engine.hasLiveSignal ? p.accent : p.textMuted.opacity(0.45))
+                        .frame(width: 7, height: 7)
+                    Text(engine.statusMessage)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(p.text)
+                        .lineLimit(1)
+                }
+                Text("Switch dropdown to System Audio (BlackHole / Input) to equalize Spotify & YouTube")
                     .font(.system(size: 11))
                     .foregroundColor(p.textMuted)
                     .lineLimit(1)
@@ -786,9 +796,9 @@ private struct ConsoleBody: View {
                 .font(.system(size: 12.5))
                 .foregroundColor(p.textMuted)
             VStack(alignment: .leading, spacing: 8) {
-                Text("1. Install free BlackHole 2ch (existential.audio/blackhole or: brew install blackhole-2ch).")
-                Text("2. In macOS System Settings → Sound → Output, select BlackHole 2ch.")
-                Text("3. In AetherEQ, switch Source to System Audio, set Input = BlackHole 2ch, and set Output = your Bluetooth Headphones or Mac Speakers.")
+                Text("1. Install BlackHole 2ch (brew install blackhole-2ch or existential.audio/blackhole) and reboot once.")
+                Text("2. In AetherEQ, switch Local Audio File → System Audio (BlackHole / Input) and click Allow on the Microphone prompt.")
+                Text("3. Keep In = BlackHole 2ch and Out = your headphones/speakers—AetherEQ routes Mac audio automatically.")
             }
             .font(.system(size: 12.5))
             Spacer()
