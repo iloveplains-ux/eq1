@@ -65,7 +65,7 @@ final class EqAppStore: ObservableObject {
     @Published var limiter: Bool = true {
         didSet { syncToEngine(); save() }
     }
-    @Published var masterVolume: Double = 0.85 {
+    @Published var masterVolume: Double = 1.0 {
         didSet { syncToEngine(); save() }
     }
     @Published var customPresets: [MacEqPreset] = [] {
@@ -652,8 +652,8 @@ private struct ConsoleBody: View {
     }
 
     private var bottomStageBar: some View {
-        HStack(spacing: 16) {
-            HStack(spacing: 8) {
+        HStack(spacing: 14) {
+            HStack(spacing: 6) {
                 Text("Preamp")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(p.textMuted)
@@ -662,25 +662,43 @@ private struct ConsoleBody: View {
                         get: { store.currentPreamp },
                         set: { store.currentPreamp = $0 }
                     ),
-                    in: -12...12,
+                    in: -12...15,
                     step: 0.5
                 )
-                    .frame(width: 140)
+                    .frame(width: 110)
                 Text(String(format: "%+.1f dB", store.currentPreamp))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(p.accent)
-                    .frame(width: 58, alignment: .trailing)
+                    .frame(width: 56, alignment: .trailing)
             }
 
-            HStack(spacing: 8) {
-                Text("Volume")
+            HStack(spacing: 6) {
+                Text("Gain")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(p.textMuted)
-                Slider(value: $store.masterVolume, in: 0...1.0)
-                    .frame(width: 130)
+                Slider(value: $store.masterVolume, in: 0...1.5)
+                    .frame(width: 100)
                 Text("\(Int((store.masterVolume * 100).rounded()))%")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(p.primary)
+                    .frame(width: 40, alignment: .trailing)
+            }
+
+            HStack(spacing: 6) {
+                Text("Headphones")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(p.textMuted)
+                Slider(
+                    value: Binding(
+                        get: { engine.hardwareOutputVolume },
+                        set: { engine.setHardwareOutputVolume($0) }
+                    ),
+                    in: 0...1.0
+                )
+                .frame(width: 100)
+                Text("\(Int((engine.hardwareOutputVolume * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(p.text)
                     .frame(width: 38, alignment: .trailing)
             }
 
@@ -690,7 +708,7 @@ private struct ConsoleBody: View {
                 .toggleStyle(.switch)
                 .font(.system(size: 11.5, weight: .medium))
 
-            Toggle("Ceiling Limiter", isOn: $store.limiter)
+            Toggle("Limiter", isOn: $store.limiter)
                 .toggleStyle(.switch)
                 .font(.system(size: 11.5, weight: .medium))
         }

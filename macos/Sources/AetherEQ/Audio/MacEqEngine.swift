@@ -181,6 +181,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     @Published var spectrumBins: [Float] = [Float](repeating: 0, count: spectrumBinCount)
     @Published var peakDbfs: Float = -60
     @Published var hasLiveSignal: Bool = false
+    @Published var hardwareOutputVolume: Double = 1.0
 
     // Manual-rendering AVAudioEngine (immune to macOS default-device switches!)
     private var outputEngine = AVAudioEngine()
@@ -245,7 +246,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     private var bypassed: Bool = false
     private var autoGainEnabled: Bool = false
     private var limiterEnabled: Bool = true
-    private var masterVolume: Double = 0.85
+    private var masterVolume: Double = 1.0
 
     private let captureIOProc: AudioDeviceIOProc = { _, _, inInputData, _, _, _, inClientData in
         guard let inClientData else { return noErr }
@@ -345,6 +346,10 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         if self.selectedInputDeviceID == 0 || !inputs.contains(where: { $0.id == self.selectedInputDeviceID }) {
             self.selectedInputDeviceID = inputs.first(where: { $0.isBlackHoleOrVirtual })?.id ?? (inputs.first?.id ?? 0)
         }
+
+        if let hwVol = readDeviceVolume(self.selectedOutputDeviceID) {
+            self.hardwareOutputVolume = hwVol
+        }
     }
 
     private func installDeviceChangeListener() {
@@ -393,6 +398,96 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         if previousSystemOutputID != 0 {
             _ = setDefaultSystemOutputDevice(previousSystemOutputID)
             previousSystemOutputID = 0
+        }
+    }
+
+    func setHardwareOutputVolume(_ volume: Double) {
+        let clamped = max(0.0, min(1.0, volume))
+        hardwareOutputVolume = clamped
+        guard selectedOutputDeviceID != 0 else { return }
+        applyDeviceVolume(selectedOutputDeviceID, volume: Float32(clamped))
+    }
+
+    private func readDeviceVolume(_ deviceID: AudioDeviceID) -> Double? {
+        guard deviceID != 0 else { return nil }
+        var vol: Float32 = 1.0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        var virtualAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceID, &virtualAddr),
+           AudioObjectGetPropertyData(deviceID, &virtualAddr, 0, nil, &size, &vol) == noErr {
+            return Double(vol)
+        }
+        var scalarAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: 1
+        )
+        if AudioObjectHasProperty(deviceID, &scalarAddr),
+           AudioObjectGetPropertyData(deviceID, &scalarAddr, 0, nil, &size, &vol) == noErr {
+            return Double(vol)
+        }
+        return nil
+    }
+
+    private func applyDeviceVolume(_ deviceID: AudioDeviceID, volume: Float32, scope: AudioObjectPropertyScope = kAudioDevicePropertyScopeOutput) {
+        guard deviceID != 0 else { return }
+        var unmute: UInt32 = volume > 0.001 ? 0 : 1
+        let muteSize = UInt32(MemoryLayout<UInt32>.size)
+        for element: UInt32 in [kAudioObjectPropertyElementMain, 1, 2] {
+            var muteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: scope,
+                mElement: element
+            )
+            var settable: DarwinBoolean = false
+            if AudioObjectHasProperty(deviceID, &muteAddr),
+               AudioObjectIsPropertySettable(deviceID, &muteAddr, &settable) == noErr,
+               settable.boolValue {
+                _ = AudioObjectSetPropertyData(deviceID, &muteAddr, 0, nil, muteSize, &unmute)
+            }
+        }
+
+        var v = max(0.0, min(1.0, volume))
+        let volSize = UInt32(MemoryLayout<Float32>.size)
+
+        if scope == kAudioDevicePropertyScopeOutput {
+            var virtualAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var settable: DarwinBoolean = false
+            if AudioObjectHasProperty(deviceID, &virtualAddr),
+               AudioObjectIsPropertySettable(deviceID, &virtualAddr, &settable) == noErr,
+               settable.boolValue {
+                _ = AudioObjectSetPropertyData(deviceID, &virtualAddr, 0, nil, volSize, &v)
+            }
+        }
+
+        for element: UInt32 in [kAudioObjectPropertyElementMain, 1, 2] {
+            var scalarAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: scope,
+                mElement: element
+            )
+            var settable: DarwinBoolean = false
+            if AudioObjectHasProperty(deviceID, &scalarAddr),
+               AudioObjectIsPropertySettable(deviceID, &scalarAddr, &settable) == noErr,
+               settable.boolValue {
+                _ = AudioObjectSetPropertyData(deviceID, &scalarAddr, 0, nil, volSize, &v)
+            }
+        }
+    }
+
+    private func ensureBlackHoleUnityGain(inputID: AudioDeviceID, outputID: AudioDeviceID) {
+        applyDeviceVolume(inputID, volume: 1.0, scope: kAudioDevicePropertyScopeInput)
+        applyDeviceVolume(inputID, volume: 1.0, scope: kAudioDevicePropertyScopeOutput)
+        if outputID != 0 {
+            applyDeviceVolume(outputID, volume: 1.0, scope: kAudioDevicePropertyScopeOutput)
         }
     }
 
@@ -862,10 +957,12 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         applyBands(bands)
         guard startOutputIO(on: selectedOutputDeviceID) else { return }
 
-        // Step 2: Switch macOS System Default Output to BlackHole 2ch (remembering headphones to restore later)
+        // Step 2: Force BlackHole 2ch to 100% unity gain (so macOS doesn't attenuate incoming audio)
+        // and switch macOS System Default Output to BlackHole 2ch (remembering headphones to restore later).
         if let inputDev = inputDevices.first(where: { $0.id == selectedInputDeviceID }),
            inputDev.isBlackHoleOrVirtual,
            let matchingOut = outputDevices.first(where: { $0.name == inputDev.name }) {
+            ensureBlackHoleUnityGain(inputID: inputDev.id, outputID: matchingOut.id)
             let currentSysOut = defaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
             if currentSysOut != matchingOut.id {
                 if previousSystemOutputID == 0,
@@ -878,6 +975,11 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
                 }
                 _ = setDefaultSystemOutputDevice(matchingOut.id)
             }
+            ensureBlackHoleUnityGain(inputID: inputDev.id, outputID: matchingOut.id)
+        }
+
+        if let hwVol = readDeviceVolume(selectedOutputDeviceID) {
+            hardwareOutputVolume = hwVol
         }
 
         let inName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name ?? deviceName(selectedInputDeviceID)
@@ -1108,7 +1210,8 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
                 autoTrim = -maxBoost * 0.72
             }
         }
-        let totalDb = bypassed ? 0.0 : (preampDb + autoTrim)
+        let boostDb = masterVolume > 1.0 ? 20.0 * log10(masterVolume) : 0.0
+        let totalDb = bypassed ? 0.0 : (preampDb + autoTrim + boostDb)
         eqUnit.globalGain = Float(max(-24.0, min(24.0, totalDb)))
         outputEngine.mainMixerNode.outputVolume = Float(max(0.0, min(1.0, masterVolume)))
     }
