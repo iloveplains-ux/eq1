@@ -1,0 +1,69 @@
+name: Build macOS App
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'macos/**'
+      - '.github/workflows/macos-app.yml'
+      - 'public/pwa-512x512.png'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Universal Binary (Apple Silicon + Intel)
+        working-directory: ./macos
+        run: swift build -c release --arch arm64 --arch x86_64
+
+      - name: Package AetherEQ.app Bundle & Icon
+        run: |
+          BIN_PATH=$(cd macos && swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
+          APP_DIR="AetherEQ.app"
+          rm -rf "$APP_DIR" AetherEQ-macOS.zip AppIcon.iconset
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" AppIcon.iconset
+
+          cp "$BIN_PATH/AetherEQ" "$APP_DIR/Contents/MacOS/AetherEQ"
+          chmod +x "$APP_DIR/Contents/MacOS/AetherEQ"
+          cp macos/Resources/Info.plist "$APP_DIR/Contents/Info.plist"
+
+          sips -z 16 16     public/pwa-512x512.png --out AppIcon.iconset/icon_16x16.png
+          sips -z 32 32     public/pwa-512x512.png --out AppIcon.iconset/icon_16x16@2x.png
+          sips -z 32 32     public/pwa-512x512.png --out AppIcon.iconset/icon_32x32.png
+          sips -z 64 64     public/pwa-512x512.png --out AppIcon.iconset/icon_32x32@2x.png
+          sips -z 128 128   public/pwa-512x512.png --out AppIcon.iconset/icon_128x128.png
+          sips -z 256 256   public/pwa-512x512.png --out AppIcon.iconset/icon_128x128@2x.png
+          sips -z 256 256   public/pwa-512x512.png --out AppIcon.iconset/icon_256x256.png
+          sips -z 512 512   public/pwa-512x512.png --out AppIcon.iconset/icon_256x256@2x.png
+          sips -z 512 512   public/pwa-512x512.png --out AppIcon.iconset/icon_512x512.png
+          sips -z 1024 1024 public/pwa-512x512.png --out AppIcon.iconset/icon_512x512@2x.png
+          iconutil -c icns AppIcon.iconset -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+          codesign --force --deep --sign - "$APP_DIR"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" AetherEQ-macOS.zip
+
+      - name: Upload AetherEQ macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetherEQ-macOS
+          path: AetherEQ-macOS.zip
+
+      - name: Publish macOS App to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest AetherEQ-macOS.zip --clobber
+          else
+            gh release create latest AetherEQ-macOS.zip \
+              --title "AetherEQ Releases" \
+              --notes "Download AetherEQ.apk (Android) or AetherEQ-macOS.zip (Mac)." \
+              --latest || gh release upload latest AetherEQ-macOS.zip --clobber
+          fi
