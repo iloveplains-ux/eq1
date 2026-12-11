@@ -16,6 +16,7 @@ struct MacTrack: Identifiable, Equatable {
     var title: String
     var artist: String
     var album: String
+    var trackNumber: Int
     var formatLabel: String
     var sampleRateHz: Double
     var bitDepth: Int
@@ -54,6 +55,7 @@ enum MacMetadataLoader {
             title: fallback.title,
             artist: fallback.artist,
             album: "Local Library",
+            trackNumber: fallback.trackNumber,
             formatLabel: formatLabel,
             sampleRateHz: 44100,
             bitDepth: 0,
@@ -78,6 +80,7 @@ enum MacMetadataLoader {
             if let t = flacMeta.title, !t.isEmpty { track.title = t }
             if let a = flacMeta.artist, !a.isEmpty { track.artist = a }
             if let al = flacMeta.album, !al.isEmpty { track.album = al }
+            if let tn = flacMeta.trackNumber, tn > 0 { track.trackNumber = tn }
             if let sr = flacMeta.sampleRate, sr > 0 { track.sampleRateHz = Double(sr) }
             if let bd = flacMeta.bitDepth, bd > 0 { track.bitDepth = bd }
             if let img = flacMeta.artwork { track.artwork = img }
@@ -120,25 +123,68 @@ enum MacMetadataLoader {
             }
         }
 
+        if track.trackNumber == 0, let allMeta = try? await asset.load(.metadata) {
+            for item in allMeta {
+                let rawKey = item.commonKey?.rawValue.lowercased() ?? (item.identifier?.rawValue.lowercased() ?? "")
+                if rawKey.contains("trck") || rawKey.contains("tracknumber") || rawKey.contains("trkn") {
+                    if let str = try? await item.load(.stringValue), let parsed = parseLeadingInt(str) {
+                        track.trackNumber = parsed
+                        break
+                    } else if let num = try? await item.load(.numberValue) {
+                        let v = num.intValue
+                        if v > 0 {
+                            track.trackNumber = v
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
         return track
     }
 
-    private static func cleanFileName(_ base: String) -> (title: String, artist: String) {
-        let parts = base.components(separatedBy: " - ")
+    private static func parseLeadingInt(_ raw: String) -> Int? {
+        let digits = raw.prefix { $0.isNumber }
+        guard !digits.isEmpty, let val = Int(digits), val > 0 else { return nil }
+        return val
+    }
+
+    private static func cleanFileName(_ base: String) -> (title: String, artist: String, trackNumber: Int) {
+        var remaining = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trackNum = 0
+
+        // Detect leading track numbers like "01 - Title" or "02. Title"
+        let prefixDigits = remaining.prefix { $0.isNumber }
+        if !prefixDigits.isEmpty && prefixDigits.count <= 3 {
+            let afterDigits = remaining.dropFirst(prefixDigits.count)
+            if let first = afterDigits.first, first == "." || first == "-" || first == " " {
+                if let n = Int(prefixDigits), n > 0 {
+                    trackNum = n
+                }
+                let stripped = afterDigits.drop { $0 == "." || $0 == "-" || $0 == " " }
+                if !stripped.isEmpty {
+                    remaining = String(stripped)
+                }
+            }
+        }
+
+        let parts = remaining.components(separatedBy: " - ")
         if parts.count >= 2 {
             let artist = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
             let title = parts.dropFirst().joined(separator: " - ").trimmingCharacters(in: .whitespacesAndNewlines)
             if !artist.isEmpty && !title.isEmpty {
-                return (title, artist)
+                return (title, artist, trackNum)
             }
         }
-        return (base.isEmpty ? "Unknown Track" : base, "Local Library")
+        return (remaining.isEmpty ? "Unknown Track" : remaining, "Local Library", trackNum)
     }
 
     private struct FlacHeaderMeta {
         var title: String?
         var artist: String?
         var album: String?
+        var trackNumber: Int?
         var sampleRate: Int?
         var bitDepth: Int?
         var artwork: NSImage?
@@ -224,6 +270,9 @@ enum MacMetadataLoader {
                     if key == "TITLE" && meta.title == nil { meta.title = val }
                     else if key == "ARTIST" && meta.artist == nil { meta.artist = val }
                     else if key == "ALBUM" && meta.album == nil { meta.album = val }
+                    else if (key == "TRACKNUMBER" || key == "TRACK") && meta.trackNumber == nil {
+                        meta.trackNumber = parseLeadingInt(val)
+                    }
                 }
             }
             p += len

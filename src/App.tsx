@@ -1117,6 +1117,7 @@ export default function App() {
                 masterVolume={masterVolume}
                 shuffle={player.shuffle}
                 repeatMode={player.repeatMode}
+                sortByAlbum={player.sortByAlbum}
                 theme={theme}
                 onMasterVolumeChange={setMasterVolume}
                 onTogglePlayPause={() => void player.togglePlayPause()}
@@ -1128,6 +1129,7 @@ export default function App() {
                 onPrevTrack={() => void player.prevTrack()}
                 onToggleShuffle={player.toggleShuffle}
                 onCycleRepeat={player.cycleRepeat}
+                onToggleSortByAlbum={player.toggleSortByAlbum}
                 onSeek={player.seek}
               />
             </div>

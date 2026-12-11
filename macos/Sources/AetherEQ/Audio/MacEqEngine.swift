@@ -186,6 +186,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     @Published var duration: Double = 0
     @Published var shuffle: Bool = false
     @Published var repeatMode: MacRepeatMode = .all
+    @Published var sortByAlbum: Bool = true
 
     var currentTrack: MacTrack? {
         queue.indices.contains(currentTrackIndex) ? queue[currentTrackIndex] : nil
@@ -864,19 +865,47 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             await MainActor.run {
                 let existingUrls = Set(self.queue.map(\.url))
                 let uniqueNew = loaded.filter { !existingUrls.contains($0.url) }
-                let insertStart = self.queue.count
                 self.queue.append(contentsOf: uniqueNew)
 
+                if self.sortByAlbum {
+                    self.sortQueueByAlbum()
+                }
+
                 if playFirstAdded || self.currentTrackIndex < 0 {
-                    if !uniqueNew.isEmpty {
-                        self.playTrackAt(insertStart)
-                    } else if let matchIdx = self.queue.firstIndex(where: { $0.url == loaded[0].url }) {
+                    let targetUrl = uniqueNew.first?.url ?? loaded[0].url
+                    if let matchIdx = self.queue.firstIndex(where: { $0.url == targetUrl }) {
                         self.playTrackAt(matchIdx)
                     }
                 } else {
                     self.statusMessage = "Added \(uniqueNew.count) track\(uniqueNew.count == 1 ? "" : "s") to queue"
                 }
             }
+        }
+    }
+
+    func toggleSortByAlbum() {
+        sortByAlbum.toggle()
+        if sortByAlbum {
+            sortQueueByAlbum()
+        }
+    }
+
+    func sortQueueByAlbum() {
+        guard queue.count > 1 else { return }
+        let activeId = currentTrack?.id
+        queue.sort { lhs, rhs in
+            let lLib = lhs.album.caseInsensitiveCompare("Local Library") == .orderedSame
+            let rLib = rhs.album.caseInsensitiveCompare("Local Library") == .orderedSame
+            if lLib != rLib { return !lLib }
+            let albCmp = lhs.album.localizedStandardCompare(rhs.album)
+            if albCmp != .orderedSame { return albCmp == .orderedAscending }
+            let lNum = lhs.trackNumber > 0 ? lhs.trackNumber : 9999
+            let rNum = rhs.trackNumber > 0 ? rhs.trackNumber : 9999
+            if lNum != rNum { return lNum < rNum }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+        if let activeId, let newIdx = queue.firstIndex(where: { $0.id == activeId }) {
+            currentTrackIndex = newIdx
         }
     }
 

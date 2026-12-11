@@ -11,8 +11,21 @@ export interface LocalTrack {
   title: string;
   artist: string;
   album: string;
+  trackNumber: number;
   format: string;
   coverUrl?: string;
+}
+
+function compareTracksByAlbum(a: LocalTrack, b: LocalTrack): number {
+  const aLib = a.album.toLowerCase() === 'local audio';
+  const bLib = b.album.toLowerCase() === 'local audio';
+  if (aLib !== bLib) return aLib ? 1 : -1;
+  const alb = a.album.localeCompare(b.album, undefined, { numeric: true, sensitivity: 'base' });
+  if (alb !== 0) return alb;
+  const aNum = a.trackNumber > 0 ? a.trackNumber : 9999;
+  const bNum = b.trackNumber > 0 ? b.trackNumber : 9999;
+  if (aNum !== bNum) return aNum - bNum;
+  return a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
 }
 
 export function useAudioPlayer() {
@@ -24,6 +37,7 @@ export function useAudioPlayer() {
   const [currentTrackIndex, setCurrentTrackIndex] = useState<number>(-1);
   const [shuffle, setShuffle] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('all');
+  const [sortByAlbum, setSortByAlbum] = useState<boolean>(true);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -128,18 +142,27 @@ export function useAudioPlayer() {
           title: meta.title,
           artist: meta.artist,
           album: meta.album,
+          trackNumber: meta.trackNumber,
           format: meta.format,
           coverUrl: meta.coverUrl,
         };
       })
     );
 
-    const startIdx = queue.length;
-    setQueue((prev) => [...prev, ...added]);
+    const nextQueue = [...queue, ...added];
+    if (sortByAlbum) {
+      nextQueue.sort(compareTracksByAlbum);
+    }
+    setQueue(nextQueue);
 
     if (playFirstAdded || currentTrackIndex === -1) {
-      setCurrentTrackIndex(startIdx);
-      await playUrlAt(added[0]);
+      const targetIdx = nextQueue.findIndex((t) => t.id === added[0].id);
+      const safeIdx = targetIdx >= 0 ? targetIdx : 0;
+      setCurrentTrackIndex(safeIdx);
+      await playUrlAt(nextQueue[safeIdx]);
+    } else if (currentTrack) {
+      const keptIdx = nextQueue.findIndex((t) => t.id === currentTrack.id);
+      if (keptIdx >= 0) setCurrentTrackIndex(keptIdx);
     }
   };
 
@@ -250,6 +273,20 @@ export function useAudioPlayer() {
   const cycleRepeat = () =>
     setRepeatMode((m) => (m === 'all' ? 'one' : m === 'one' ? 'off' : 'all'));
 
+  const toggleSortByAlbum = () => {
+    const nextSort = !sortByAlbum;
+    setSortByAlbum(nextSort);
+    if (nextSort && queue.length > 1) {
+      const activeId = currentTrack?.id;
+      const sorted = [...queue].sort(compareTracksByAlbum);
+      setQueue(sorted);
+      if (activeId) {
+        const newIdx = sorted.findIndex((t) => t.id === activeId);
+        if (newIdx >= 0) setCurrentTrackIndex(newIdx);
+      }
+    }
+  };
+
   // Sync with iOS Lock Screen / Control Center / Bluetooth media keys
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
@@ -298,6 +335,7 @@ export function useAudioPlayer() {
     duration,
     shuffle,
     repeatMode,
+    sortByAlbum,
     setCurrentTime,
     setDuration,
     setIsPlaying,
@@ -312,6 +350,7 @@ export function useAudioPlayer() {
     handleTrackEnded,
     toggleShuffle,
     cycleRepeat,
+    toggleSortByAlbum,
     seek,
   };
 }

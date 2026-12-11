@@ -1,13 +1,15 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   Disc3,
   FolderPlus,
+  Layers,
   ListMusic,
   Pause,
   Play,
   Repeat,
   Repeat1,
+  Search,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -30,6 +32,7 @@ interface AudioPlayerPanelProps {
   masterVolume: number;
   shuffle: boolean;
   repeatMode: RepeatMode;
+  sortByAlbum: boolean;
   theme: ColorTheme;
   onMasterVolumeChange: (val: number) => void;
   onTogglePlayPause: () => void;
@@ -41,6 +44,7 @@ interface AudioPlayerPanelProps {
   onPrevTrack: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
+  onToggleSortByAlbum: () => void;
   onSeek: (time: number) => void;
 }
 
@@ -63,6 +67,7 @@ export const AudioPlayerPanel: React.FC<AudioPlayerPanelProps> = ({
   masterVolume,
   shuffle,
   repeatMode,
+  sortByAlbum,
   theme,
   onMasterVolumeChange,
   onTogglePlayPause,
@@ -74,13 +79,56 @@ export const AudioPlayerPanel: React.FC<AudioPlayerPanelProps> = ({
   onPrevTrack,
   onToggleShuffle,
   onCycleRepeat,
+  onToggleSortByAlbum,
   onSeek,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [libraryTab, setLibraryTab] = useState<'queue' | 'signals'>(
-    queue.length > 0 ? 'queue' : 'queue'
-  );
+  const [libraryTab, setLibraryTab] = useState<'queue' | 'signals'>('queue');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const filteredTracks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return queue
+      .map((track, index) => ({ track, index }))
+      .filter(({ track }) => {
+        if (!q) return true;
+        return (
+          track.title.toLowerCase().includes(q) ||
+          track.artist.toLowerCase().includes(q) ||
+          track.album.toLowerCase().includes(q) ||
+          track.fileName.toLowerCase().includes(q)
+        );
+      });
+  }, [queue, searchQuery]);
+
+  const albumGroups = useMemo(() => {
+    const groups: Array<{
+      id: string;
+      albumName: string;
+      coverUrl?: string;
+      items: Array<{ track: LocalTrack; index: number }>;
+    }> = [];
+
+    for (const entry of filteredTracks) {
+      const alb = entry.track.album || 'Local Audio';
+      const last = groups[groups.length - 1];
+      if (last && last.albumName.toLowerCase() === alb.toLowerCase()) {
+        last.items.push(entry);
+        if (!last.coverUrl && entry.track.coverUrl) {
+          last.coverUrl = entry.track.coverUrl;
+        }
+      } else {
+        groups.push({
+          id: `${alb}-${entry.index}`,
+          albumName: alb,
+          coverUrl: entry.track.coverUrl,
+          items: [entry],
+        });
+      }
+    }
+    return groups;
+  }, [filteredTracks]);
 
   const activeSynth = SYNTH_TRACKS.find((t) => t.id === activeSynthId) ?? SYNTH_TRACKS[0];
   const isFileMode = sourceMode === 'file' && currentTrack !== null;
@@ -407,70 +455,259 @@ export const AudioPlayerPanel: React.FC<AudioPlayerPanelProps> = ({
               </div>
             </button>
           ) : (
-            <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5">
-              {queue.map((track, idx) => {
-                const active = isFileMode && idx === currentTrackIndex;
-                return (
-                  <div
-                    key={track.id}
-                    className="w-full min-h-[52px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2.5 transition-colors"
-                    style={{
-                      backgroundColor: active
-                        ? `rgba(${theme.primaryRgb}, 0.14)`
-                        : theme.surfaceAlt,
-                      borderColor: active ? theme.accent : theme.border,
-                    }}
-                  >
+            <div className="space-y-2.5">
+              {/* Search & Sort Toolbar */}
+              <div className="flex items-center gap-2">
+                <div
+                  className="flex items-center gap-2 flex-1 min-w-0 px-2.5 py-1.5 rounded-xl border"
+                  style={{
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                  }}
+                >
+                  <Search className="w-3.5 h-3.5 shrink-0" style={{ color: theme.textMuted }} />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search songs, artists, albums…"
+                    className="w-full bg-transparent text-xs outline-none"
+                    style={{ color: theme.text }}
+                    aria-label="Search songs in queue"
+                  />
+                  {searchQuery && (
                     <button
                       type="button"
-                      onClick={() => onPlayTrackAt(idx)}
-                      className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
-                    >
-                      <div
-                        className="w-9 h-9 rounded-lg overflow-hidden border shrink-0 flex items-center justify-center"
-                        style={{
-                          backgroundColor: theme.surface,
-                          borderColor: theme.border,
-                        }}
-                      >
-                        {track.coverUrl ? (
-                          <img
-                            src={track.coverUrl}
-                            alt=""
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <Disc3
-                            className="w-4 h-4"
-                            style={{ color: active ? theme.accent : theme.textMuted }}
-                          />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div
-                          className="text-xs font-semibold truncate"
-                          style={{ color: active ? theme.accent : theme.text }}
-                        >
-                          {track.title}
-                        </div>
-                        <div className="text-[11px] truncate" style={{ color: theme.textMuted }}>
-                          {track.artist} · {track.format}
-                        </div>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onRemoveTrack(track.id)}
-                      aria-label={`Remove ${track.title}`}
-                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg hover:opacity-75 cursor-pointer"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Clear search"
+                      className="shrink-0 cursor-pointer hover:opacity-80"
                       style={{ color: theme.textMuted }}
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onToggleSortByAlbum}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: sortByAlbum
+                      ? `rgba(${theme.primaryRgb}, 0.16)`
+                      : theme.surfaceAlt,
+                    borderColor: sortByAlbum ? theme.primary : theme.border,
+                    color: sortByAlbum ? theme.primary : theme.textMuted,
+                  }}
+                  title="Toggle sorting by Album"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>{sortByAlbum ? 'By Album' : 'Order'}</span>
+                </button>
+              </div>
+
+              {filteredTracks.length === 0 ? (
+                <div
+                  className="rounded-xl border p-4 text-center space-y-1.5"
+                  style={{
+                    backgroundColor: theme.surfaceAlt,
+                    borderColor: theme.border,
+                  }}
+                >
+                  <div className="text-xs" style={{ color: theme.textMuted }}>
+                    No songs matching &ldquo;{searchQuery}&rdquo;
                   </div>
-                );
-              })}
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="text-xs font-semibold cursor-pointer"
+                    style={{ color: theme.accent }}
+                  >
+                    Clear Search
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                  {sortByAlbum
+                    ? albumGroups.map((group) => (
+                        <div key={group.id} className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 px-1 pt-1">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div
+                                className="w-5 h-5 rounded overflow-hidden border shrink-0 flex items-center justify-center"
+                                style={{
+                                  backgroundColor: theme.surface,
+                                  borderColor: theme.border,
+                                }}
+                              >
+                                {group.coverUrl ? (
+                                  <img
+                                    src={group.coverUrl}
+                                    alt=""
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <Disc3 className="w-3 h-3" style={{ color: theme.primary }} />
+                                )}
+                              </div>
+                              <span
+                                className="text-[11px] font-bold truncate"
+                                style={{ color: theme.primary }}
+                              >
+                                {group.albumName}
+                              </span>
+                            </div>
+                            <span
+                              className="font-mono text-[10px] px-1.5 py-0.5 rounded"
+                              style={{
+                                backgroundColor: theme.surfaceAlt,
+                                color: theme.textMuted,
+                              }}
+                            >
+                              {group.items.length}
+                            </span>
+                          </div>
+
+                          {group.items.map(({ track, index: idx }) => {
+                            const active = isFileMode && idx === currentTrackIndex;
+                            return (
+                              <div
+                                key={track.id}
+                                className="w-full min-h-[50px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2.5 transition-colors"
+                                style={{
+                                  backgroundColor: active
+                                    ? `rgba(${theme.primaryRgb}, 0.14)`
+                                    : theme.surfaceAlt,
+                                  borderColor: active ? theme.accent : theme.border,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => onPlayTrackAt(idx)}
+                                  className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                                >
+                                  <div
+                                    className="w-8 h-8 rounded-lg overflow-hidden border shrink-0 flex items-center justify-center"
+                                    style={{
+                                      backgroundColor: theme.surface,
+                                      borderColor: theme.border,
+                                    }}
+                                  >
+                                    {track.coverUrl ? (
+                                      <img
+                                        src={track.coverUrl}
+                                        alt=""
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <Disc3
+                                        className="w-4 h-4"
+                                        style={{ color: active ? theme.accent : theme.textMuted }}
+                                      />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      {track.trackNumber > 0 && (
+                                        <span
+                                          className="font-mono text-[10px] shrink-0"
+                                          style={{ color: active ? theme.accent : theme.textMuted }}
+                                        >
+                                          {track.trackNumber.toString().padStart(2, '0')}
+                                        </span>
+                                      )}
+                                      <span
+                                        className="text-xs font-semibold truncate"
+                                        style={{ color: active ? theme.accent : theme.text }}
+                                      >
+                                        {track.title}
+                                      </span>
+                                    </div>
+                                    <div className="text-[11px] truncate" style={{ color: theme.textMuted }}>
+                                      {track.artist} · {track.format}
+                                    </div>
+                                  </div>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => onRemoveTrack(track.id)}
+                                  aria-label={`Remove ${track.title}`}
+                                  className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg hover:opacity-75 cursor-pointer"
+                                  style={{ color: theme.textMuted }}
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ))
+                    : filteredTracks.map(({ track, index: idx }) => {
+                        const active = isFileMode && idx === currentTrackIndex;
+                        return (
+                          <div
+                            key={track.id}
+                            className="w-full min-h-[52px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2.5 transition-colors"
+                            style={{
+                              backgroundColor: active
+                                ? `rgba(${theme.primaryRgb}, 0.14)`
+                                : theme.surfaceAlt,
+                              borderColor: active ? theme.accent : theme.border,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onPlayTrackAt(idx)}
+                              className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <div
+                                className="w-9 h-9 rounded-lg overflow-hidden border shrink-0 flex items-center justify-center"
+                                style={{
+                                  backgroundColor: theme.surface,
+                                  borderColor: theme.border,
+                                }}
+                              >
+                                {track.coverUrl ? (
+                                  <img
+                                    src={track.coverUrl}
+                                    alt=""
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <Disc3
+                                    className="w-4 h-4"
+                                    style={{ color: active ? theme.accent : theme.textMuted }}
+                                  />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div
+                                  className="text-xs font-semibold truncate"
+                                  style={{ color: active ? theme.accent : theme.text }}
+                                >
+                                  {track.title}
+                                </div>
+                                <div className="text-[11px] truncate" style={{ color: theme.textMuted }}>
+                                  {track.artist} · {track.format}
+                                </div>
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onRemoveTrack(track.id)}
+                              aria-label={`Remove ${track.title}`}
+                              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg hover:opacity-75 cursor-pointer"
+                              style={{ color: theme.textMuted }}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                </div>
+              )}
             </div>
           )
         ) : (
