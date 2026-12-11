@@ -217,7 +217,7 @@ struct EqCurveView: View {
                 .padding(.top, 8)
                 .allowsHitTesting(false)
             }
-            .frame(height: 220)
+            .frame(height: 196)
             .background(palette.surfaceAlt)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(

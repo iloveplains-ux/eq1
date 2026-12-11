@@ -19,7 +19,8 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("Accelerate"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("MediaPlayer")
             ]
         )
     ]

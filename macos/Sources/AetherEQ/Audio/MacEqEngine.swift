@@ -1,9 +1,11 @@
 import Accelerate
+import AppKit
 import AudioToolbox
 import AVFoundation
 import CoreAudio
 import CoreMedia
 import Foundation
+import MediaPlayer
 import os
 
 struct MacAudioDevice: Identifiable, Hashable {
@@ -176,7 +178,18 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
 
     @Published var loadedFileName: String?
     @Published var isPlaying: Bool = false
-    @Published var statusMessage: String = "Ready — Load an audio file or switch to BlackHole 2ch for Spotify/YouTube"
+    @Published var statusMessage: String = "Ready — Load lossless/FLAC tracks or switch to BlackHole 2ch"
+
+    @Published var queue: [MacTrack] = []
+    @Published var currentTrackIndex: Int = -1
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var shuffle: Bool = false
+    @Published var repeatMode: MacRepeatMode = .all
+
+    var currentTrack: MacTrack? {
+        queue.indices.contains(currentTrackIndex) ? queue[currentTrackIndex] : nil
+    }
 
     @Published var spectrumBins: [Float] = [Float](repeating: 0, count: spectrumBinCount)
     @Published var peakDbfs: Float = -60
@@ -225,6 +238,8 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     private let ringBuffer = StereoRingBuffer()
     private let spectrumBuffer = MonoSpectrumBuffer(capacity: 2048)
     private var audioFile: AVAudioFile?
+    private var seekOffsetFrames: AVAudioFramePosition = 0
+    private var playbackEpoch: Int = 0
     private var lastSignalTime: CFAbsoluteTime = 0
 
     // FFT setup (2048-point real FFT via Accelerate)
@@ -283,6 +298,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         installDeviceChangeListener()
         setupOutputPipeline(for: selectedOutputDeviceID)
         applyBands(bands)
+        setupRemoteCommands()
         startSpectrumTimer()
     }
 
@@ -777,9 +793,11 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         selectedOutputDeviceID = deviceID
         let wasCapturing = (sourceMode == .systemCapture && isPlaying)
         let wasPlayingFile = (sourceMode == .localFile && isPlaying)
+        let resumeTime = currentTime
 
         if wasPlayingFile {
-            playerNode.pause()
+            playbackEpoch += 1
+            playerNode.stop()
         }
         if wasCapturing {
             stopCaptureEngine()
@@ -788,49 +806,273 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         setupOutputPipeline(for: deviceID)
         applyBands(bands)
 
-        if wasPlayingFile, audioFile != nil {
-            scheduleFileFromStart()
+        if wasPlayingFile, let file = audioFile {
+            let resumeFrame = AVAudioFramePosition(max(0, resumeTime) * file.fileFormat.sampleRate)
+            scheduleFileSegment(atFrame: resumeFrame)
             playerNode.play()
             if startOutputIO(on: deviceID) {
                 isPlaying = true
+                updateNowPlayingInfo()
             }
         } else if wasCapturing {
             startSystemCapture()
         }
     }
 
-    // MARK: - Playback & BlackHole Capture
+    // MARK: - Playback, Lossless Queue & BlackHole Capture
 
-    func loadLocalFile(url: URL) {
-        stopAllPlayback()
-        restoreSystemOutputIfNeeded()
-        sourceMode = .localFile
-        do {
-            let file = try AVAudioFile(forReading: url)
-            audioFile = file
-            loadedFileName = url.lastPathComponent
-            setupOutputPipeline(for: selectedOutputDeviceID)
-            applyBands(bands)
-            scheduleFileFromStart()
-            playerNode.play()
-            if startOutputIO(on: selectedOutputDeviceID) {
-                isPlaying = true
-                statusMessage = "Playing \(url.lastPathComponent) through 20-Band EQ"
+    func addAudioFiles(urls: [URL], playFirstAdded: Bool = true) {
+        var collected: [URL] = []
+        let fm = FileManager.default
+        for url in urls {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                if let enumerator = fm.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    var folderFiles: [URL] = []
+                    for case let child as URL in enumerator {
+                        if MacMetadataLoader.supportedExtensions.contains(child.pathExtension.lowercased()) {
+                            folderFiles.append(child)
+                        }
+                    }
+                    folderFiles.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                    collected.append(contentsOf: folderFiles)
+                }
+            } else if MacMetadataLoader.supportedExtensions.contains(url.pathExtension.lowercased()) {
+                collected.append(url)
             }
-        } catch {
-            statusMessage = "Could not load file: \(error.localizedDescription)"
+        }
+
+        guard !collected.isEmpty else {
+            statusMessage = "No supported FLAC, ALAC, WAV, AIFF, or MP3 files found"
+            return
+        }
+
+        statusMessage = "Loading \(collected.count) audio track\(collected.count == 1 ? "" : "s")…"
+
+        Task {
+            var loaded: [MacTrack] = []
+            for fileUrl in collected {
+                let track = await MacMetadataLoader.loadTrack(from: fileUrl)
+                loaded.append(track)
+            }
+            guard !loaded.isEmpty else { return }
+
+            await MainActor.run {
+                let existingUrls = Set(self.queue.map(\.url))
+                let uniqueNew = loaded.filter { !existingUrls.contains($0.url) }
+                let insertStart = self.queue.count
+                self.queue.append(contentsOf: uniqueNew)
+
+                if playFirstAdded || self.currentTrackIndex < 0 {
+                    if !uniqueNew.isEmpty {
+                        self.playTrackAt(insertStart)
+                    } else if let matchIdx = self.queue.firstIndex(where: { $0.url == loaded[0].url }) {
+                        self.playTrackAt(matchIdx)
+                    }
+                } else {
+                    self.statusMessage = "Added \(uniqueNew.count) track\(uniqueNew.count == 1 ? "" : "s") to queue"
+                }
+            }
         }
     }
 
-    private func scheduleFileFromStart() {
+    func loadLocalFile(url: URL) {
+        addAudioFiles(urls: [url], playFirstAdded: true)
+    }
+
+    func playTrackAt(_ index: Int) {
+        guard queue.indices.contains(index) else { return }
+        stopAllPlayback()
+        restoreSystemOutputIfNeeded()
+        sourceMode = .localFile
+        currentTrackIndex = index
+        let track = queue[index]
+
+        do {
+            let file = try AVAudioFile(forReading: track.url)
+            audioFile = file
+            loadedFileName = track.title
+            let rate = max(8000.0, file.fileFormat.sampleRate)
+            let fileDuration = Double(file.length) / rate
+            duration = fileDuration > 0 ? fileDuration : track.duration
+            currentTime = 0
+            seekOffsetFrames = 0
+
+            setupOutputPipeline(for: selectedOutputDeviceID)
+            applyBands(bands)
+            scheduleFileSegment(atFrame: 0)
+            playerNode.play()
+            if startOutputIO(on: selectedOutputDeviceID) {
+                isPlaying = true
+                statusMessage = "Playing \(track.title) · \(track.specLine)"
+                updateNowPlayingInfo()
+            }
+        } catch {
+            statusMessage = "Could not play \(track.fileName): \(error.localizedDescription)"
+        }
+    }
+
+    func removeTrack(id: UUID) {
+        guard let idx = queue.firstIndex(where: { $0.id == id }) else { return }
+        let removingCurrent = (idx == currentTrackIndex)
+        queue.remove(at: idx)
+
+        if queue.isEmpty {
+            if sourceMode == .localFile {
+                stopAllPlayback()
+                audioFile = nil
+            }
+            currentTrackIndex = -1
+            loadedFileName = nil
+            currentTime = 0
+            duration = 0
+            updateNowPlayingInfo()
+            return
+        }
+
+        if removingCurrent {
+            let nextIdx = min(idx, queue.count - 1)
+            if sourceMode == .localFile && isPlaying {
+                playTrackAt(nextIdx)
+            } else {
+                currentTrackIndex = nextIdx
+                loadedFileName = queue[nextIdx].title
+                duration = queue[nextIdx].duration
+                currentTime = 0
+                audioFile = try? AVAudioFile(forReading: queue[nextIdx].url)
+                updateNowPlayingInfo()
+            }
+        } else if idx < currentTrackIndex {
+            currentTrackIndex -= 1
+        }
+    }
+
+    func clearQueue() {
+        if sourceMode == .localFile {
+            stopAllPlayback()
+            audioFile = nil
+        }
+        queue.removeAll()
+        currentTrackIndex = -1
+        loadedFileName = nil
+        currentTime = 0
+        duration = 0
+        if sourceMode == .localFile {
+            statusMessage = "Queue cleared — Drop FLAC, WAV, ALAC, or MP3 files"
+        }
+        updateNowPlayingInfo()
+    }
+
+    func toggleShuffle() {
+        shuffle.toggle()
+    }
+
+    func cycleRepeat() {
+        switch repeatMode {
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        case .off: repeatMode = .all
+        }
+    }
+
+    func nextTrack() {
+        guard !queue.isEmpty else { return }
+        if shuffle && queue.count > 1 {
+            var candidates = Array(0..<queue.count)
+            candidates.removeAll { $0 == currentTrackIndex }
+            if let randomIdx = candidates.randomElement() {
+                playTrackAt(randomIdx)
+                return
+            }
+        }
+        let nextIdx = currentTrackIndex >= 0 ? (currentTrackIndex + 1) % queue.count : 0
+        playTrackAt(nextIdx)
+    }
+
+    func prevTrack() {
+        guard !queue.isEmpty else { return }
+        if sourceMode == .localFile && currentTime > 3.0 {
+            seek(to: 0)
+            return
+        }
+        let prevIdx = currentTrackIndex > 0 ? currentTrackIndex - 1 : (queue.count - 1)
+        playTrackAt(prevIdx)
+    }
+
+    func seek(to seconds: Double) {
+        guard sourceMode == .localFile, let file = audioFile, duration > 0 else { return }
+        let clampedTime = max(0, min(max(0, duration - 0.1), seconds))
+        let targetFrame = AVAudioFramePosition(clampedTime * file.fileFormat.sampleRate)
+        let wasPlaying = isPlaying
+
+        scheduleFileSegment(atFrame: targetFrame)
+        currentTime = clampedTime
+
+        if wasPlaying {
+            if !outputEngine.isRunning {
+                try? outputEngine.start()
+            }
+            playerNode.play()
+            if startOutputIO(on: selectedOutputDeviceID) {
+                isPlaying = true
+            }
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func handleLocalTrackFinished() {
+        guard sourceMode == .localFile, !queue.isEmpty else { return }
+        if repeatMode == .one && queue.indices.contains(currentTrackIndex) {
+            playTrackAt(currentTrackIndex)
+            return
+        }
+        if shuffle && queue.count > 1 {
+            var candidates = Array(0..<queue.count)
+            candidates.removeAll { $0 == currentTrackIndex }
+            if let randomIdx = candidates.randomElement() {
+                playTrackAt(randomIdx)
+                return
+            }
+        }
+        if currentTrackIndex + 1 < queue.count {
+            playTrackAt(currentTrackIndex + 1)
+        } else if repeatMode == .all {
+            playTrackAt(0)
+        } else {
+            stopAllPlayback()
+            currentTime = 0
+            statusMessage = "Queue finished"
+            updateNowPlayingInfo()
+        }
+    }
+
+    private func scheduleFileSegment(atFrame startFrame: AVAudioFramePosition) {
         guard let file = audioFile else { return }
+        playbackEpoch += 1
+        let expectedEpoch = playbackEpoch
+        let total = max(1, file.length)
+        let clampedStart = max(0, min(total - 1, startFrame))
+        let remaining = max(1, min(AVAudioFramePosition(UInt32.max), total - clampedStart))
+        seekOffsetFrames = clampedStart
+
         playerNode.stop()
-        file.framePosition = 0
-        playerNode.scheduleFile(file, at: nil) { [weak self] in
+        playerNode.scheduleSegment(
+            file,
+            startingFrame: clampedStart,
+            frameCount: AVAudioFrameCount(remaining),
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
             DispatchQueue.main.async {
-                guard let self, self.sourceMode == .localFile, self.isPlaying else { return }
-                self.scheduleFileFromStart()
-                self.playerNode.play()
+                guard let self,
+                      self.playbackEpoch == expectedEpoch,
+                      self.sourceMode == .localFile,
+                      self.isPlaying else { return }
+                self.handleLocalTrackFinished()
             }
         }
     }
@@ -841,30 +1083,49 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
                 stopAllPlayback()
                 restoreSystemOutputIfNeeded()
                 statusMessage = "System EQ paused (Mac audio restored)"
+                updateNowPlayingInfo()
             } else {
                 startSystemCapture()
             }
         } else {
-            guard audioFile != nil else {
-                statusMessage = "Choose an audio file first or switch to System Audio"
+            if audioFile == nil {
+                if !queue.isEmpty {
+                    playTrackAt(max(0, currentTrackIndex))
+                } else {
+                    statusMessage = "Add FLAC/WAV/MP3 songs or switch to System Audio"
+                }
                 return
             }
             if isPlaying {
+                playbackEpoch += 1
                 playerNode.pause()
                 stopOutputIO()
                 isPlaying = false
-                statusMessage = "Paused"
+                statusMessage = "Paused · \(currentTrack?.title ?? loadedFileName ?? "Audio")"
+                updateNowPlayingInfo()
             } else {
                 if !outputEngine.isRunning {
                     try? outputEngine.start()
                 }
+                if seekOffsetFrames >= totalOrZeroFrames() {
+                    scheduleFileSegment(atFrame: 0)
+                }
                 playerNode.play()
                 if startOutputIO(on: selectedOutputDeviceID) {
                     isPlaying = true
-                    statusMessage = "Playing \(loadedFileName ?? "Audio")"
+                    if let track = currentTrack {
+                        statusMessage = "Playing \(track.title) · \(track.specLine)"
+                    } else {
+                        statusMessage = "Playing \(loadedFileName ?? "Audio")"
+                    }
+                    updateNowPlayingInfo()
                 }
             }
         }
+    }
+
+    private func totalOrZeroFrames() -> AVAudioFramePosition {
+        audioFile?.length ?? 0
     }
 
     func switchSourceMode(_ mode: MacSourceMode) {
@@ -872,10 +1133,95 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
         sourceMode = mode
         if mode == .systemCapture {
             startSystemCapture()
+            updateNowPlayingInfo()
         } else {
             restoreSystemOutputIfNeeded()
-            statusMessage = loadedFileName != nil ? "Ready: \(loadedFileName!)" : "Load an audio file to play"
+            if let track = currentTrack {
+                statusMessage = "Ready: \(track.title) · \(track.specLine)"
+            } else if let name = loadedFileName {
+                statusMessage = "Ready: \(name)"
+            } else {
+                statusMessage = "Add FLAC, ALAC, WAV, or MP3 songs to play"
+            }
+            updateNowPlayingInfo()
         }
+    }
+
+    // MARK: - macOS Now Playing & Media Keys
+
+    private func setupRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, !self.isPlaying else { return }
+                self.togglePlayPause()
+            }
+            return .success
+        }
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.isPlaying else { return }
+                self.togglePlayPause()
+            }
+            return .success
+        }
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.togglePlayPause()
+            }
+            return .success
+        }
+        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.nextTrack()
+            }
+            return .success
+        }
+        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.prevTrack()
+            }
+            return .success
+        }
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            DispatchQueue.main.async {
+                self?.seek(to: posEvent.positionTime)
+            }
+            return .success
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        let infoCenter = MPNowPlayingInfoCenter.default()
+        guard sourceMode == .localFile, let track = currentTrack else {
+            infoCenter.nowPlayingInfo = nil
+            infoCenter.playbackState = isPlaying ? .playing : .paused
+            return
+        }
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album,
+            MPMediaItemPropertyPlaybackDuration: duration > 0 ? duration : track.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+        ]
+        if let artwork = track.artwork, artwork.size.width > 0, artwork.size.height > 0 {
+            let size = artwork.size
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: size) { _ in artwork }
+        }
+        infoCenter.nowPlayingInfo = info
+        infoCenter.playbackState = isPlaying ? .playing : .paused
     }
 
     func startSystemCapture() {
@@ -1156,6 +1502,7 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
     }
 
     private func stopAllPlayback() {
+        playbackEpoch += 1
         stopCaptureEngine()
         playerNode.stop()
         stopOutputIO()
@@ -1291,6 +1638,20 @@ final class MacEqEngine: NSObject, ObservableObject, AVCaptureAudioDataOutputSam
             self.spectrumBins = nextBins
             self.peakDbfs = self.peakDbfs * 0.65 + peakDbVal * 0.35
             self.hasLiveSignal = isLive
+
+            if self.sourceMode == .localFile,
+               self.isPlaying,
+               let file = self.audioFile,
+               let nodeTime = self.playerNode.lastRenderTime,
+               let playerTime = self.playerNode.playerTime(forNodeTime: nodeTime) {
+                let fileRate = max(8000.0, file.fileFormat.sampleRate)
+                let pRate = max(8000.0, playerTime.sampleRate)
+                let elapsedFrames = Double(self.seekOffsetFrames) + Double(playerTime.sampleTime) * (fileRate / pRate)
+                let nextTime = max(0, min(self.duration, elapsedFrames / fileRate))
+                if abs(nextTime - self.currentTime) >= 0.04 {
+                    self.currentTime = nextTime
+                }
+            }
         }
     }
 }

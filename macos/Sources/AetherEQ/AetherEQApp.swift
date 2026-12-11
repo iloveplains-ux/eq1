@@ -7,35 +7,261 @@ struct AetherEQApp: App {
     @StateObject private var store = EqAppStore()
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "main") {
             MainConsoleView()
                 .environmentObject(store)
-                .frame(minWidth: 960, minHeight: 680)
+                .frame(minWidth: 940, idealWidth: 1180, minHeight: 580, idealHeight: 700)
         }
         .windowStyle(.hiddenTitleBar)
 
         MenuBarExtra("AetherEQ", systemImage: store.bypassed ? "slider.vertical.3" : "waveform.path.ecg") {
+            MenuBarControlView(store: store, engine: store.engine)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MenuBarControlView: View {
+    @ObservedObject var store: EqAppStore
+    @ObservedObject var engine: MacEqEngine
+    @Environment(\.openWindow) private var openWindow
+
+    var p: WadaPalette { store.palette }
+
+    private var activeOutputName: String {
+        engine.outputDevices.first(where: { $0.id == engine.selectedOutputDeviceID })?.name ?? "Headphones"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("AetherEQ")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(p.primary)
+                    Text(store.activePresetName)
+                        .font(.system(size: 11))
+                        .foregroundColor(p.textMuted)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button {
+                    store.bypassed.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(store.bypassed ? p.textMuted : p.accent)
+                            .frame(width: 6, height: 6)
+                        Text(store.bypassed ? "Bypassed" : "EQ On")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(store.bypassed ? p.surfaceAlt : p.accent.opacity(0.16))
+                    .foregroundColor(store.bypassed ? p.textMuted : p.accent)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(store.bypassed ? p.border : p.accent, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Quick Headphones Hardware Volume Control (works even with main window closed)
             VStack(alignment: .leading, spacing: 6) {
-                Text("AetherEQ · \(store.activePresetName)")
-                    .font(.headline)
-                Toggle("EQ Active", isOn: Binding(
-                    get: { !store.bypassed },
-                    set: { store.bypassed = !$0; store.syncToEngine() }
-                ))
-                Divider()
-                ForEach(MacEqPreset.factory.prefix(6)) { preset in
-                    Button(preset.name) {
-                        store.applyPreset(preset)
+                HStack {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(p.accent)
+                    Text(activeOutputName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(p.text)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(Int((engine.hardwareOutputVolume * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(p.accent)
+                    Button("100%") {
+                        engine.setHardwareOutputVolume(1.0)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(p.surface)
+                    .foregroundColor(p.primary)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(p.border, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { engine.hardwareOutputVolume },
+                        set: { engine.setHardwareOutputVolume($0) }
+                    ),
+                    in: 0...1.0
+                )
+                .tint(p.accent)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("DSP Gain")
+                                .foregroundColor(p.textMuted)
+                            Spacer()
+                            Text("\(Int((store.masterVolume * 100).rounded()))%")
+                                .foregroundColor(p.primary)
+                        }
+                        .font(.system(size: 10, design: .monospaced))
+                        Slider(value: $store.masterVolume, in: 0...1.5)
+                            .tint(p.primary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Preamp")
+                                .foregroundColor(p.textMuted)
+                            Spacer()
+                            Text(String(format: "%+.1f dB", store.currentPreamp))
+                                .foregroundColor(p.text)
+                        }
+                        .font(.system(size: 10, design: .monospaced))
+                        Slider(
+                            value: Binding(
+                                get: { store.currentPreamp },
+                                set: { store.currentPreamp = $0 }
+                            ),
+                            in: -12...15,
+                            step: 0.5
+                        )
+                        .tint(p.primary)
                     }
                 }
-                Divider()
-                Button("Quit AetherEQ") {
-                    store.engine.restoreSystemOutputIfNeeded()
-                    NSApplication.shared.terminate(nil)
+            }
+            .padding(10)
+            .background(p.surfaceAlt)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(p.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            // Mini Transport / Now Playing
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    if engine.sourceMode == .localFile, let track = engine.currentTrack {
+                        Text(track.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(p.text)
+                            .lineLimit(1)
+                        Text("\(track.artist) · \(track.formatLabel)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(p.textMuted)
+                            .lineLimit(1)
+                    } else {
+                        Text(engine.sourceMode == .systemCapture ? "System Audio (BlackHole 2ch)" : "Local Lossless Player")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(p.text)
+                            .lineLimit(1)
+                        Text(engine.isPlaying ? "EQ Active" : "Paused")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(engine.isPlaying ? p.accent : p.textMuted)
+                    }
+                }
+
+                Spacer()
+
+                if engine.sourceMode == .localFile && !engine.queue.isEmpty {
+                    Button { engine.prevTrack() } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(p.text)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button { engine.togglePlayPause() } label: {
+                    Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .frame(width: 28, height: 28)
+                        .background(p.primary)
+                        .foregroundColor(p.bg)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+
+                if engine.sourceMode == .localFile && !engine.queue.isEmpty {
+                    Button { engine.nextTrack() } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(p.text)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(8)
+            .padding(9)
+            .background(p.surfaceAlt)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(p.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            // Quick EQ Presets
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Quick Presets")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(p.textMuted)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 5) {
+                    ForEach(MacEqPreset.factory.prefix(6)) { preset in
+                        let active = store.activePresetId == preset.id
+                        Button {
+                            store.applyPreset(preset)
+                        } label: {
+                            Text(preset.name)
+                                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(active ? p.primary : p.surfaceAlt)
+                                .foregroundColor(active ? p.bg : p.text)
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(active ? p.primary : p.border, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Button {
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    if let win = NSApplication.shared.windows.first(where: { $0.canBecomeMain }) {
+                        win.makeKeyAndOrderFront(nil)
+                    } else {
+                        openWindow(id: "main")
+                    }
+                } label: {
+                    Text("Open AetherEQ Window")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(p.primary)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    engine.restoreSystemOutputIfNeeded()
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    Text("Quit")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(p.textMuted)
+                }
+                .buttonStyle(.plain)
+            }
         }
+        .padding(14)
+        .frame(width: 316)
+        .background(p.bg)
+        .foregroundColor(p.text)
     }
 }
 
@@ -269,6 +495,7 @@ struct MainConsoleView: View {
     @State private var showBlackHoleGuide = false
     @State private var showSavePrompt = false
     @State private var newPresetName = ""
+    @State private var showPlayerSidebar = true
 
     var body: some View {
         ConsoleBody(
@@ -277,7 +504,8 @@ struct MainConsoleView: View {
             showPaletteSheet: $showPaletteSheet,
             showBlackHoleGuide: $showBlackHoleGuide,
             showSavePrompt: $showSavePrompt,
-            newPresetName: $newPresetName
+            newPresetName: $newPresetName,
+            showPlayerSidebar: $showPlayerSidebar
         )
     }
 }
@@ -289,20 +517,43 @@ private struct ConsoleBody: View {
     @Binding var showBlackHoleGuide: Bool
     @Binding var showSavePrompt: Bool
     @Binding var newPresetName: String
+    @Binding var showPlayerSidebar: Bool
 
     var p: WadaPalette { store.palette }
 
     var body: some View {
-        VStack(spacing: 14) {
-            headerBar
-            audioRoutingBar
-            mainEqCard
-            bottomStageBar
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 11) {
+                headerBar
+                audioRoutingBar
+
+                HStack(alignment: .top, spacing: 12) {
+                    mainEqCard
+                        .frame(maxWidth: .infinity)
+
+                    if showPlayerSidebar {
+                        MacPlayerPanel(
+                            engine: engine,
+                            palette: p,
+                            onAddFiles: openAudioFileDialog
+                        )
+                        .frame(width: 288)
+                    }
+                }
+
+                bottomStageBar
+            }
+            .padding(14)
         }
-        .padding(18)
         .background(p.bg)
         .foregroundColor(p.text)
-        .animation(.easeInOut(duration: 0.3), value: store.paletteId)
+        .animation(.easeInOut(duration: 0.25), value: store.paletteId)
+        .animation(.easeInOut(duration: 0.22), value: showPlayerSidebar)
+        .onChange(of: engine.sourceMode) { mode in
+            if mode == .localFile && !showPlayerSidebar {
+                showPlayerSidebar = true
+            }
+        }
         .sheet(isPresented: $showPaletteSheet) {
             paletteSheet
         }
@@ -338,7 +589,7 @@ private struct ConsoleBody: View {
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 5)
                     .background(p.surface)
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(p.border, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -354,38 +605,58 @@ private struct ConsoleBody: View {
 
             Spacer()
 
-            Button {
-                store.bypassed.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(store.bypassed ? p.textMuted : p.accent)
-                        .frame(width: 7, height: 7)
-                    Text(store.bypassed ? "Bypassed" : "EQ On")
-                        .font(.system(size: 12, weight: .semibold))
+            HStack(spacing: 8) {
+                Button {
+                    showPlayerSidebar.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "music.note.list")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Player")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(showPlayerSidebar ? p.primary.opacity(0.16) : p.surface)
+                    .foregroundColor(showPlayerSidebar ? p.primary : p.textMuted)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(showPlayerSidebar ? p.primary : p.border, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(store.bypassed ? p.surface : p.accent.opacity(0.15))
-                .foregroundColor(store.bypassed ? p.textMuted : p.accent)
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(store.bypassed ? p.border : p.accent, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .buttonStyle(.plain)
+
+                Button {
+                    store.bypassed.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(store.bypassed ? p.textMuted : p.accent)
+                            .frame(width: 7, height: 7)
+                        Text(store.bypassed ? "Bypassed" : "EQ On")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(store.bypassed ? p.surface : p.accent.opacity(0.15))
+                    .foregroundColor(store.bypassed ? p.textMuted : p.accent)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(store.bypassed ? p.border : p.accent, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
     }
 
     private var audioRoutingBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 engine.togglePlayPause()
             } label: {
                 Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 14, weight: .bold))
-                    .frame(width: 38, height: 38)
+                    .font(.system(size: 13, weight: .bold))
+                    .frame(width: 34, height: 34)
                     .background(p.primary)
                     .foregroundColor(p.bg)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
             }
             .buttonStyle(.plain)
 
@@ -395,17 +666,42 @@ private struct ConsoleBody: View {
                         .fill(engine.hasLiveSignal ? p.accent : p.textMuted.opacity(0.45))
                         .frame(width: 7, height: 7)
                     Text(engine.statusMessage)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(p.text)
                         .lineLimit(1)
                 }
-                Text("Switch dropdown to System Audio (BlackHole / Input) to equalize Spotify & YouTube")
-                    .font(.system(size: 11))
+                Text("Play FLAC/ALAC directly or switch to System Audio (BlackHole 2ch) · Click Menu Bar icon for instant volume")
+                    .font(.system(size: 10.5))
                     .foregroundColor(p.textMuted)
                     .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
+
+            // Quick inline Headphones volume right in the top bar so it's always reachable without scrolling/maximizing
+            HStack(spacing: 5) {
+                Image(systemName: "headphones")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(p.accent)
+                Slider(
+                    value: Binding(
+                        get: { engine.hardwareOutputVolume },
+                        set: { engine.setHardwareOutputVolume($0) }
+                    ),
+                    in: 0...1.0
+                )
+                .tint(p.accent)
+                .frame(width: 82)
+                Text("\(Int((engine.hardwareOutputVolume * 100).rounded()))%")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(p.text)
+                    .frame(width: 34, alignment: .trailing)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(p.surfaceAlt)
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(p.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
 
             Picker("", selection: Binding(
                 get: { engine.sourceMode },
@@ -416,7 +712,7 @@ private struct ConsoleBody: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 195)
+            .frame(width: 175)
 
             if engine.sourceMode == .systemCapture {
                 Picker("In", selection: Binding(
@@ -430,9 +726,9 @@ private struct ConsoleBody: View {
                         Text(dev.name).tag(dev.id)
                     }
                 }
-                .frame(width: 170)
+                .frame(width: 145)
             } else {
-                Button("Open Audio…") {
+                Button("Add Songs…") {
                     openAudioFileDialog()
                 }
                 .buttonStyle(.bordered)
@@ -446,35 +742,35 @@ private struct ConsoleBody: View {
                     Text(dev.name).tag(dev.id)
                 }
             }
-            .frame(width: 180)
+            .frame(width: 155)
 
             Button("BlackHole Guide") {
                 showBlackHoleGuide = true
             }
             .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .font(.system(size: 10.5, weight: .semibold))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
             .background(p.surfaceAlt)
             .foregroundColor(p.accent)
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(p.border, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 9))
         }
-        .padding(12)
+        .padding(10)
         .background(p.surface)
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(p.border, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     private var mainEqCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("20-Band Audiophile Equalizer")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundColor(p.text)
                     Text("25Hz–16kHz AVAudioUnitEQ · 2048-pt Accelerate FFT · 0.1 dB precision")
-                        .font(.system(size: 11))
+                        .font(.system(size: 10.5))
                         .foregroundColor(p.textMuted)
                 }
                 Spacer()
@@ -522,13 +818,13 @@ private struct ConsoleBody: View {
                             store.applyPreset(preset)
                         } label: {
                             Text(preset.name)
-                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
                                 .background(active ? p.primary : p.surfaceAlt)
                                 .foregroundColor(active ? p.bg : p.text)
-                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(active ? p.primary : p.border, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? p.primary : p.border, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(.plain)
                     }
@@ -550,13 +846,13 @@ private struct ConsoleBody: View {
             )
 
             // 20 Precision Channel Sliders
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 ForEach(store.currentBands.indices, id: \.self) { idx in
                     let band = store.currentBands[idx]
                     let isSel = store.selectedBandIndex == idx
-                    VStack(spacing: 6) {
+                    VStack(spacing: 4) {
                         Text(String(format: "%+.1f", band.gain))
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
                             .foregroundColor(isSel ? p.accent : p.textMuted)
                             .lineLimit(1)
 
@@ -574,23 +870,23 @@ private struct ConsoleBody: View {
                         }
 
                         Text(band.label)
-                            .font(.system(size: 9.5, weight: isSel ? .bold : .medium, design: .monospaced))
+                            .font(.system(size: 9, weight: isSel ? .bold : .medium, design: .monospaced))
                             .foregroundColor(isSel ? p.accent : p.textMuted)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 3)
                     .background(isSel ? p.surfaceAlt.opacity(0.7) : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
             }
-            .frame(height: 170)
+            .frame(height: 142)
 
             // Selected Band Parametric Inspector
             if store.currentBands.indices.contains(store.selectedBandIndex) {
                 let b = store.currentBands[store.selectedBandIndex]
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     Text("Band \(store.selectedBandIndex + 1) · \(Int(b.frequency.rounded())) Hz")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(p.accent)
 
                     HStack(spacing: 6) {
@@ -604,7 +900,7 @@ private struct ConsoleBody: View {
                             ),
                             in: max(18, b.defaultFrequency * 0.65)...min(20000, b.defaultFrequency * 1.45)
                         )
-                        .frame(width: 130)
+                        .frame(width: 115)
                     }
 
                     HStack(spacing: 6) {
@@ -618,7 +914,7 @@ private struct ConsoleBody: View {
                             ),
                             in: 0.4...8.0
                         )
-                        .frame(width: 110)
+                        .frame(width: 100)
                     }
 
                     Picker("", selection: Binding(
@@ -630,7 +926,7 @@ private struct ConsoleBody: View {
                         Text("High Shelf").tag(EqBandFilterKind.highShelf)
                     }
                     .labelsHidden()
-                    .frame(width: 110)
+                    .frame(width: 105)
 
                     Spacer()
 
@@ -638,14 +934,14 @@ private struct ConsoleBody: View {
                         store.resetSelectedBand()
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
                 .background(p.surfaceAlt)
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(p.border, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
-        .padding(14)
+        .padding(12)
         .background(p.surface)
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(p.border, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -665,7 +961,7 @@ private struct ConsoleBody: View {
                     in: -12...15,
                     step: 0.5
                 )
-                    .frame(width: 110)
+                .frame(width: 105)
                 Text(String(format: "%+.1f dB", store.currentPreamp))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(p.accent)
@@ -677,7 +973,7 @@ private struct ConsoleBody: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(p.textMuted)
                 Slider(value: $store.masterVolume, in: 0...1.5)
-                    .frame(width: 100)
+                    .frame(width: 95)
                 Text("\(Int((store.masterVolume * 100).rounded()))%")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(p.primary)
@@ -695,7 +991,7 @@ private struct ConsoleBody: View {
                     ),
                     in: 0...1.0
                 )
-                .frame(width: 100)
+                .frame(width: 95)
                 Text("\(Int((engine.hardwareOutputVolume * 100).rounded()))%")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(p.text)
@@ -712,8 +1008,8 @@ private struct ConsoleBody: View {
                 .toggleStyle(.switch)
                 .font(.system(size: 11.5, weight: .medium))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(p.surface)
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(p.border, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -738,7 +1034,7 @@ private struct ConsoleBody: View {
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
             .background(p.surfaceAlt)
             .foregroundColor(p.text)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.border, lineWidth: 1))
@@ -747,10 +1043,18 @@ private struct ConsoleBody: View {
 
     private func openAudioFileDialog() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.audio]
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            engine.loadLocalFile(url: url)
+        var types: [UTType] = [.audio, .folder]
+        for ext in MacMetadataLoader.supportedExtensions {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        panel.allowedContentTypes = types
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            showPlayerSidebar = true
+            engine.addAudioFiles(urls: panel.urls, playFirstAdded: true)
         }
     }
 
