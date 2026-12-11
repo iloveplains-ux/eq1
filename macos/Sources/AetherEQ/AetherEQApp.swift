@@ -233,7 +233,10 @@ private struct MenuBarControlView: View {
             HStack {
                 Button {
                     NSApplication.shared.activate(ignoringOtherApps: true)
-                    if let win = NSApplication.shared.windows.first(where: { $0.canBecomeMain }) {
+                    if let win = NSApplication.shared.windows.first(where: { $0.canBecomeMain && !($0 is NSPanel) }) {
+                        if win.isMiniaturized {
+                            win.deminiaturize(nil)
+                        }
                         win.makeKeyAndOrderFront(nil)
                     } else {
                         openWindow(id: "main")
